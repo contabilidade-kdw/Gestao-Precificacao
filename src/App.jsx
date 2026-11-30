@@ -87,7 +87,8 @@ function Field({ label, children, className = '' }) {
   return <label className={`field ${className}`}><span>{label}</span>{children}</label>;
 }
 
-function Modal({ title, onClose, children, className = '', closeDisabled = false, closeOnBackdrop = true, hideCloseButton = false }) {
+// Em App.jsx
+function Modal({ title, onClose, children, className = '', closeDisabled = false, closeOnBackdrop = false, hideCloseButton = true }) {
   return <div className="modal-backdrop" onMouseDown={(event) => !closeDisabled && closeOnBackdrop && event.target === event.currentTarget && onClose()}>
     <section className={`modal ${className}`}><header><h2>{title}</h2>{!hideCloseButton && <button className="icon-button" onClick={onClose} aria-label="Fechar" disabled={closeDisabled}><X size={19} /></button>}</header>{children}</section>
   </div>;
@@ -349,7 +350,12 @@ function App() {
   const [user, setUser] = useState(null);
   const [profile, setProfile] = useState(null);
   const [loading, setLoading] = useState(true);
-  const [screen, setScreen] = useState('painel');
+  const [screen, setScreen] = useState(() => sessionStorage.getItem('atrativa-active-screen') || 'painel');
+
+  useEffect(() => {
+    sessionStorage.setItem('atrativa-active-screen', screen);
+  }, [screen]);
+
   const [products, setProducts] = useState([]);
   const [materials, setMaterials] = useState([]);
   const [materialMovements, setMaterialMovements] = useState([]);
@@ -366,8 +372,7 @@ function App() {
   const [unreadMessages, setUnreadMessages] = useState([]);
   const [onlineUserIds, setOnlineUserIds] = useState([]);
   const [error, setError] = useState('');
-
-  useEffect(() => {
+ useEffect(() => {
     if (demoMode) {
       try {
         const demoSession = getDemoAdmin();
@@ -378,25 +383,37 @@ function App() {
       return undefined;
     }
     if (!supabase) { setLoading(false); return undefined; }
+
+    let currentUid = null;
     const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
       const currentUser = session?.user ? { ...session.user, uid: session.user.id } : null;
-      setUser(currentUser);
-      setProfile(null);
       if (!currentUser) {
+        currentUid = null;
+        setUser(null);
+        setProfile(null);
         setLoading(false);
         return;
       }
-      setLoading(true);
-      queueMicrotask(async () => {
-        try {
-          const snapshot = await getDoc(doc(db, 'profiles', currentUser.uid));
-          setProfile(snapshot.exists() ? { id: snapshot.id, ...snapshot.data() } : null);
-        } catch (issue) {
-          setError(userError(issue));
-        } finally {
-          setLoading(false);
-        }
-      });
+
+      const isSameUser = currentUid === currentUser.uid;
+      currentUid = currentUser.uid;
+      setUser(currentUser);
+
+      // Só exibe tela de carregamento no login inicial, nunca na renovação de aba
+      if (!isSameUser) {
+        setProfile(null);
+        setLoading(true);
+        queueMicrotask(async () => {
+          try {
+            const snapshot = await getDoc(doc(db, 'profiles', currentUser.uid));
+            setProfile(snapshot.exists() ? { id: snapshot.id, ...snapshot.data() } : null);
+          } catch (issue) {
+            setError(userError(issue));
+          } finally {
+            setLoading(false);
+          }
+        });
+      }
     });
     return () => subscription.unsubscribe();
   }, []);

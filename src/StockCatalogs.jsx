@@ -18,9 +18,9 @@ const stockState = (material) => Number(material.stock) <= 0
     : { label: 'Em estoque', className: 'available' };
 const currencyExport = (value) => Number(value || 0).toFixed(2).replace('.', ',');
 
-function CatalogModal({ title, onClose, children }) {
-  return <div className="modal-backdrop" onMouseDown={(event) => event.target === event.currentTarget && onClose()}>
-    <section className="modal catalog-modal"><header><h2>{title}</h2><button className="icon-button" onClick={onClose} aria-label="Fechar"><X size={19} /></button></header>{children}</section>
+function CatalogModal({ title, onClose, children, closeOnBackdrop = false, hideCloseButton = true }) {
+  return <div className="modal-backdrop" onMouseDown={(event) => closeOnBackdrop && event.target === event.currentTarget && onClose()}>
+    <section className="modal catalog-modal"><header><h2>{title}</h2>{!hideCloseButton && <button className="icon-button" onClick={onClose} aria-label="Fechar"><X size={19} /></button>}</header>{children}</section>
   </div>;
 }
 
@@ -177,6 +177,8 @@ function Field({ label, children }) {
   return <label className="field"><span>{label}</span>{children}</label>;
 }
 
+const finishedDraftKey = 'atrativa-finished-product-draft';
+
 const defaultCostRows = () => [
   { nature: 'Mão de obra', classification: 'direct', description: '', basis: 'Horas × valor/hora', amount: '' },
   { nature: 'Frete', classification: 'direct', description: '', basis: 'Valor fixo / %', amount: '' },
@@ -214,29 +216,67 @@ export function FinishedProductsCatalog({ products, materials, productCost, onRu
 
   function beginEdit(product = null, duplicate = false) {
     const previous = product?.composition;
-    setEditing(product ? { ...product, duplicate } : null);
-    setDraft({
+    const nextEditing = product ? { ...product, duplicate } : null;
+    const nextDraft = {
       name: duplicate ? `${product?.name || ''} (cópia)` : product?.name || '',
       sku: duplicate ? '' : product?.sku || '',
       category: product?.category || '',
       salesUnit: product?.salesUnit || 'un',
       stock: duplicate ? '0' : String(Number(product?.stock) || 0),
       status: product?.status === 'draft' ? 'draft' : 'active',
-    });
-    setMaterialRows((previous?.materials || []).map((item) => ({ ...item })));
-    setCostRows((previous?.costs || (product ? legacyCosts(product) : defaultCostRows())).map((item) => ({ ...item })));
+    };
+    const nextMaterials = (previous?.materials || []).map((item) => ({ ...item }));
+    const nextCosts = (previous?.costs || (product ? legacyCosts(product) : defaultCostRows())).map((item) => ({ ...item }));
+
+    setEditing(nextEditing);
+    setDraft(nextDraft);
+    setMaterialRows(nextMaterials);
+    setCostRows(nextCosts);
+    sessionStorage.setItem(finishedDraftKey, JSON.stringify({
+      editing: nextEditing,
+      draft: nextDraft,
+      materialRows: nextMaterials,
+      costRows: nextCosts,
+    }));
     onScreenChange('cadastro-produto');
   }
+
   function closeEditor() {
+    sessionStorage.removeItem(finishedDraftKey);
     setEditing(null);
     setDraft(null);
     setMaterialRows([]);
     setCostRows(defaultCostRows());
     onScreenChange('produtos');
   }
+
   useEffect(() => {
-    if (screen === 'cadastro-produto' && !draft) beginEdit();
+    if (screen === 'cadastro-produto' && draft) {
+      sessionStorage.setItem(finishedDraftKey, JSON.stringify({ editing, draft, materialRows, costRows }));
+    }
+  }, [screen, editing, draft, materialRows, costRows]);
+
+  useEffect(() => {
+    if (screen === 'cadastro-produto' && !draft) {
+      const saved = sessionStorage.getItem(finishedDraftKey);
+      if (saved) {
+        try {
+          const parsed = JSON.parse(saved);
+          if (parsed?.draft) {
+            setEditing(parsed.editing || null);
+            setDraft(parsed.draft);
+            setMaterialRows(parsed.materialRows || []);
+            setCostRows(parsed.costRows || defaultCostRows());
+            return;
+          }
+        } catch {
+          sessionStorage.removeItem(finishedDraftKey);
+        }
+      }
+      beginEdit();
+    }
   }, [screen, draft]);
+
   function updateDraft(key, value) { setDraft((current) => ({ ...current, [key]: value })); }
   function updateMaterialRow(index, key, value) {
     setMaterialRows((rows) => rows.map((row, rowIndex) => {
