@@ -1258,10 +1258,6 @@ function StockPage({ products, materials = [], materialMovements = [], expenses,
             && (maxValue === null || Number(movementAmount) <= maxValue)));
     });
   }, [allMovements, reportMovementFilter, movementTypeFilter, reportCodeFilter, reportOriginFilter, reportProductFilter, reportDateFrom, reportDateTo, movementValueFrom, movementValueTo]);
-  const orderedMovements = useMemo(
-    () => filteredMovements.slice().sort((a, b) => b.sortValue - a.sortValue),
-    [filteredMovements],
-  );
   const today = dateOnlyValue(new Date());
   const summaryPeriodStart = summaryPeriod === 'today'
     ? today
@@ -1291,29 +1287,68 @@ function StockPage({ products, materials = [], materialMovements = [], expenses,
   const visibleStockProducts = products.filter(
     (product) => String(product.name || '').trim().toLocaleLowerCase('pt-BR') !== 'painel acm',
   );
+  const filteredStockCards = useMemo(() => {
+    const codeTerm = reportCodeFilter.trim().toLocaleLowerCase('pt-BR');
+    const productTerm = reportProductFilter.trim().toLocaleLowerCase('pt-BR');
+    const originTerm = reportOriginFilter.trim().toLocaleLowerCase('pt-BR');
+    const minValue = movementValueFrom === '' ? null : Number(movementValueFrom);
+    const maxValue = movementValueTo === '' ? null : Number(movementValueTo);
+
+    return visibleStockProducts.filter((product) => {
+      const stockQty = Number(product.stock) || 0;
+      const stockTotalCost = stockQty * productCost(product, products, expenses, activeDreReport, materials);
+      const createdDate = dateFilterValue(product.createdAt);
+
+      const movementMatches = !reportMovementFilter
+        || (reportMovementFilter === 'in' && stockQty > 0)
+        || (reportMovementFilter === 'out' && stockQty === 0);
+
+      const typeMatches = !movementTypeFilter
+        || movementTypeFilter === 'Cadastro'
+        || movementTypeFilter === 'Manual';
+
+      const codeMatches = !codeTerm
+        || String(product.sku || '').toLocaleLowerCase('pt-BR').includes(codeTerm);
+
+      const productMatches = !productTerm
+        || `${product.name || ''} ${product.description || ''}`.toLocaleLowerCase('pt-BR').includes(productTerm);
+
+      const originMatches = !originTerm
+        || `${product.description || ''} ${product.name || ''}`.toLocaleLowerCase('pt-BR').includes(originTerm);
+
+      const dateFromMatches = !reportDateFrom || (createdDate && createdDate >= reportDateFrom);
+      const dateToMatches = !reportDateTo || (createdDate && createdDate <= reportDateTo);
+
+      const valueMatches = (minValue === null && maxValue === null)
+        || ((minValue === null || stockTotalCost >= minValue)
+          && (maxValue === null || stockTotalCost <= maxValue));
+
+      return movementMatches
+        && typeMatches
+        && codeMatches
+        && productMatches
+        && originMatches
+        && dateFromMatches
+        && dateToMatches
+        && valueMatches;
+    });
+  }, [
+    visibleStockProducts,
+    products,
+    expenses,
+    activeDreReport,
+    materials,
+    reportMovementFilter,
+    movementTypeFilter,
+    reportCodeFilter,
+    reportProductFilter,
+    reportOriginFilter,
+    reportDateFrom,
+    reportDateTo,
+    movementValueFrom,
+    movementValueTo,
+  ]);
   const stockAdjustmentProducts = products.slice().sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'pt-BR'));
-  function openMovementProductEditor(item) {
-    if (item.materialMovement) return;
-    if (item.sourceType === 'Importação') {
-      const reportProduct = reportProductByCode.get(item.code);
-      if (reportProduct) {
-        setStockReportProductDetail(reportProduct);
-        return;
-      }
-      setStockProductPickerType('report');
-      setStockProductPickerId('');
-      setStockProductPickerOpen(true);
-      return;
-    }
-    const product = productById.get(item.productId);
-    if (product) {
-      setStockProductDetail(product);
-      return;
-    }
-    setStockProductPickerType('catalog');
-    setStockProductPickerId('');
-    setStockProductPickerOpen(true);
-  }
   function openSelectedStockProduct() {
     const options = stockProductPickerType === 'report' ? stockReportProducts : stockAdjustmentProducts;
     const product = options.find((item) => item.id === stockProductPickerId);
@@ -1669,24 +1704,6 @@ function StockPage({ products, materials = [], materialMovements = [], expenses,
         <Field label="Valor até (R$)"><input type="number" min={movementValueFrom || 0} step="0.01" value={movementValueTo} onChange={(event) => setMovementValueTo(event.currentTarget.value)} /></Field>
       </div>
     </div>
-    <div className="table-wrap stock-movements-wrap"><table className="stock-movement-table"><thead><tr><th>Tipo</th><th>Movimento</th><th>Data</th><th>Código</th><th>Produto</th><th>Origem / finalidade</th><th>Entrada · qtde / R$</th><th>Saída · qtde / R$</th><th>Saldo</th><th>Ações</th></tr></thead><tbody>
-      {orderedMovements.map((item) => {
-        const hasEntry = Number(item.entryQuantity) > 0;
-        const hasExit = Number(item.exitQuantity) > 0;
-        return <tr key={item.id}>
-          <td data-label="Tipo">{item.sourceType}</td>
-          <td data-label="Movimento"><div className="stock-report-movement-types">{hasEntry && <span className="movement-type positive"><ArrowDownToLine size={14} /> Entrada</span>}{hasExit && <span className="movement-type negative"><ArrowUpFromLine size={14} /> Saída</span>}{item.movementType === 'create' && 'Cadastro'}{item.movementType === 'import' && 'Saldo importado'}{!hasEntry && !hasExit && !['create', 'import'].includes(item.movementType) && '—'}</div></td>
-          <td data-label="Data">{item.date ? dateOnlyLabel(item.date) : '—'}</td>
-          <td data-label="Código">{item.code || '—'}</td>
-          <td data-label="Produto"><strong>{item.productName || '—'}</strong></td>
-          <td data-label="Origem / finalidade">{item.origin || '—'}{item.purpose ? <small className="table-sub">{item.purpose}</small> : null}{item.document ? <small className="table-sub">Doc. {item.document}</small> : null}</td>
-          <td data-label="Entrada">{hasEntry ? <><span>{stockQuantityLabel(item.entryQuantity)} {item.quantityUnit || 'un.'}</span><small className="table-sub">{item.entryValue == null ? 'Valor não informado' : money(item.entryValue)}</small></> : '—'}</td>
-          <td data-label="Saída">{hasExit ? <><span>{stockQuantityLabel(item.exitQuantity)} {item.quantityUnit || 'un.'}</span><small className="table-sub">{item.exitValue == null ? 'Valor não informado' : money(item.exitValue)}</small></> : '—'}</td>
-          <td data-label="Saldo">{item.balanceQuantity == null ? '—' : `${stockQuantityLabel(item.balanceQuantity)} ${item.quantityUnit || 'un.'}`}</td>
-          <td data-label="Ações" className="stock-movement-action-cell">{item.materialMovement ? '—' : <button type="button" className="icon-button" title="Editar produto" aria-label={`Editar produto da movimentação ${item.productName || ''}`} onClick={() => openMovementProductEditor(item)}><Pencil size={14} /></button>}</td>
-        </tr>;
-      })}
-    </tbody></table>{!filteredMovements.length && <div className="empty-state"><Boxes size={25} /><p>{allMovements.length ? 'Nenhuma movimentação corresponde aos filtros.' : 'As movimentações aparecerão aqui.'}</p></div>}</div>
   </section>;
   return <><input ref={reportFileInput} type="file" accept=".xls,.xlsx" hidden onChange={selectStockReport} />
     <section className="panel stock-summary-panel">
@@ -1710,7 +1727,7 @@ function StockPage({ products, materials = [], materialMovements = [], expenses,
       profile={profile}
       renderMovementHistory={renderMovementHistory}
     />
-    <div className="stock-cards">{visibleStockProducts.map((product) => <article className="stock-card" key={product.id}><div className="stock-card-top"><div className="metric-icon blue"><Package size={18} /></div><div className="stock-card-actions"><span className={Number(product.stock) > 0 ? 'stock-status' : 'stock-status zero'}>{Number(product.stock) > 0 ? 'Disponível' : 'Sem saldo'}</span><button type="button" className="icon-button" title="Editar produto" aria-label={`Editar ${product.name}`} onClick={() => setStockProductDetail(product)}><Pencil size={15} /></button><button type="button" className="icon-button danger-text" title={Number(product.stock) > 0 ? 'Zere o estoque antes de excluir' : 'Excluir produto'} aria-label={`Excluir ${product.name}`} onClick={() => removeStockProduct(product)}><Trash2 size={15} /></button></div></div><h3>{product.name}</h3><div className="stock-quantity"><strong>{product.stock || 0}</strong><span>unidades</span></div><div className="stock-foot"><span>Custo em estoque</span><strong>{money(Number(product.stock || 0) * productCost(product, products, expenses, activeDreReport, materials))}</strong></div></article>)}</div>
+    <div className="stock-cards">{filteredStockCards.map((product) => <article className="stock-card" key={product.id}><div className="stock-card-top"><div className="metric-icon blue"><Package size={18} /></div><div className="stock-card-actions"><span className={Number(product.stock) > 0 ? 'stock-status' : 'stock-status zero'}>{Number(product.stock) > 0 ? 'Disponível' : 'Sem saldo'}</span><button type="button" className="icon-button" title="Editar produto" aria-label={`Editar ${product.name}`} onClick={() => setStockProductDetail(product)}><Pencil size={15} /></button><button type="button" className="icon-button danger-text" title={Number(product.stock) > 0 ? 'Zere o estoque antes de excluir' : 'Excluir produto'} aria-label={`Excluir ${product.name}`} onClick={() => removeStockProduct(product)}><Trash2 size={15} /></button></div></div><h3>{product.name}</h3><div className="stock-quantity"><strong>{product.stock || 0}</strong><span>unidades</span></div><div className="stock-foot"><span>Custo em estoque</span><strong>{money(Number(product.stock || 0) * productCost(product, products, expenses, activeDreReport, materials))}</strong></div></article>)}</div>
     {importModal && <Modal title={importSource === 'erp' ? 'Importar relatório do ERP' : 'Importar arquivo para o estoque'} onClose={closeImportModal} closeDisabled={importBusy} className="stock-import-modal"><div className="modal-form">
       {importFile && <p className="muted">Arquivo: <strong>{importFile.name}</strong></p>}
       <div className="quote-info"><Upload size={17} /><span>{importSource === 'erp' ? 'Relatório ERP: o código vem da coluna A, o produto da B e a quantidade da coluna Quant. Est. (U:W). O total das colunas X:Z é somado; linhas com total menor ou igual a zero são ignoradas.' : 'As quantidades serão somadas ao saldo atual. Os produtos precisam estar cadastrados e serão localizados pelo SKU ou, sem SKU, pelo nome exato. Planilhas usam a primeira aba; arquivos limitados a 10 MB e processados em lotes.'}</span></div>
@@ -1859,6 +1876,24 @@ function QuotesPage({ products, materials = [], expenses, quotes, profiles, onRu
   const [contactsLoading, setContactsLoading] = useState(false);
   const [sharing, setSharing] = useState(false);
 
+  const eligibleProducts = useMemo(
+    () => (products || []).filter(
+      (item) => item.status !== 'inactive'
+        && item.status !== 'draft'
+        && String(item.name || '').trim().toLocaleLowerCase('pt-BR') !== 'painel acm',
+    ),
+    [products],
+  );
+
+  function hasExceededStock(quote) {
+    if (!quote) return false;
+    const product = (products || []).find((item) => item.id === quote.productId)
+      || (products || []).find((item) => String(item.name || '').trim().toLocaleLowerCase('pt-BR') === String(quote.productName || '').trim().toLocaleLowerCase('pt-BR'));
+    const availableStock = Number(product?.stock) || 0;
+    const requestedQuantity = Number(quote.quantity) || 0;
+    return requestedQuantity > availableStock;
+  }
+
   function openQuoteForm(quote = null) {
     setRevisionQuote(quote);
     if (quote) {
@@ -1906,7 +1941,7 @@ function QuotesPage({ products, materials = [], expenses, quotes, profiles, onRu
   async function saveQuote(event) {
     event.preventDefault();
     const data = new FormData(event.currentTarget);
-    const product = products.find((item) => item.id === data.get('productId'));
+    const product = eligibleProducts.find((item) => item.id === data.get('productId'));
     if (!product) return;
 
     const quantity = asNumber(data.get('quantity'));
@@ -2003,6 +2038,10 @@ function QuotesPage({ products, materials = [], expenses, quotes, profiles, onRu
       await onRun(async () => { throw new Error('O orçamento venceu e não pode ser registrado como venda.'); });
       return;
     }
+    if (hasExceededStock(quote)) {
+      await onRun(async () => { throw new Error('Atenção! A quantidade selecionada é superior ao valor em estoque'); });
+      return;
+    }
     if (Number(quote.unitPrice) < Number(quote.unitCost)) {
       setBelowCostQuote(quote);
       return;
@@ -2020,6 +2059,9 @@ function QuotesPage({ products, materials = [], expenses, quotes, profiles, onRu
     if (!quote) return false;
     if (isQuoteExpired(quote)) {
       return onRun(async () => { throw new Error('O orçamento venceu e não pode ser registrado como venda.'); });
+    }
+    if (hasExceededStock(quote)) {
+      return onRun(async () => { throw new Error('Atenção! A quantidade selecionada é superior ao valor em estoque'); });
     }
     if (Number(quote.unitPrice) < Number(quote.unitCost) && justification.length < 10) {
       return onRun(async () => { throw new Error('Justificativa obrigatória: informe pelo menos 10 caracteres para liberar esta venda.'); });
@@ -2185,8 +2227,10 @@ function QuotesPage({ products, materials = [], expenses, quotes, profiles, onRu
                 : quote.status === 'pending' ? 'pending' : 'open';
     return customerMatches && dateMatches && (!statusFilter || quoteStatus === statusFilter);
   });
-  const eligibleProducts = products.filter((item) => item.status !== 'inactive' && item.status !== 'draft');
   const draftProduct = eligibleProducts.find((item) => item.id === quoteDraft.productId);
+  const draftExceedsStock = Boolean(
+    draftProduct && (asNumber(quoteDraft.quantity) > (Number(draftProduct.stock) || 0)),
+  );
   const suggestedUnitPrice = draftProduct
     ? roundMoney(productCost(draftProduct, products, expenses, activeDreReport, materials) * (1 + asNumber(quoteDraft.margin) / 100))
     : 0;
@@ -2215,6 +2259,7 @@ function QuotesPage({ products, materials = [], expenses, quotes, profiles, onRu
         const isExceptionallyCancelled = Boolean(quote.exceptionalCancelled);
         const isCancelled = isOutOfTermCancelled || isExceptionallyCancelled;
         const expired = isQuoteExpired(quote) && quote.status !== 'effective' && !isCancelled;
+        const exceedsStock = hasExceededStock(quote);
         const canCancelOutOfTerm = !isCancelled
           && isQuoteExpired(quote)
           && ['approved', 'effective'].includes(quote.status);
@@ -2275,6 +2320,9 @@ function QuotesPage({ products, materials = [], expenses, quotes, profiles, onRu
               {Number(quote.unitPrice) < Number(quote.unitCost) && <small className="warning-text">Preço abaixo do custo</small>}
             </div>
           </div>
+          {exceedsStock && quote.status !== 'effective' && !isCancelled && (
+            <div className="warning-text" role="alert">Atenção! A quantidade selecionada é superior ao valor em estoque</div>
+          )}
           <footer className="quote-card-footer">
             {canChat(profile) && <div className="quote-card-footer-group quote-card-communication" aria-label="Ações de comunicação">
               <button type="button" className="secondary-button" onClick={() => openShareDialog(quote)}><MessageCircle size={14} /> Chat</button>
@@ -2284,7 +2332,7 @@ function QuotesPage({ products, materials = [], expenses, quotes, profiles, onRu
             {['approved', 'effective'].includes(quote.status) && <button type="button" className="secondary-button" onClick={() => exportQuotePdf(quote, profiles, onRun)}><Download size={14} /> Exportar PDF</button>}
             {!isCancelled && !expired && quote.status === 'pending' && <button type="button" className="small-primary" onClick={() => approveQuoteItem(quote)}>Aprovar orçamento</button>}
             {!isCancelled && quote.status === 'pending' && <button type="button" className="secondary-button quote-reject-button" onClick={() => rejectQuoteItem(quote)}><Ban size={14} /> Recusar orçamento</button>}
-            {!isCancelled && !expired && quote.status === 'approved' && <button type="button" className="small-primary" onClick={() => concludeQuote(quote)}>Registrar venda</button>}
+            {!isCancelled && !expired && quote.status === 'approved' && <button type="button" className="small-primary" disabled={exceedsStock} onClick={() => concludeQuote(quote)}>Registrar venda</button>}
             {canCancelOutOfTerm && <button type="button" className="secondary-button danger-text" onClick={() => { setOutOfTermQuote(quote); setOutOfTermReason(''); }}><Ban size={14} /> Cancelar fora do prazo</button>}
             {canCancelExceptionally && <button type="button" className="secondary-button danger-text" onClick={() => { setExceptionalQuote(quote); setExceptionalReason(''); }}><Ban size={14} /> Cancelar excepcionalmente</button>}
             {!isCancelled && quote.status === 'rejected' && <><button type="button" className="secondary-button" onClick={() => openQuoteForm(quote)}><RotateCcw size={14} /> Revisar orçamento</button><button type="button" className="secondary-button" onClick={() => removeRejectedQuote(quote)}><Trash2 size={14} /> Excluir orçamento</button></>}
@@ -2310,6 +2358,9 @@ function QuotesPage({ products, materials = [], expenses, quotes, profiles, onRu
       <Field label="E-mail do cliente (opcional)"><input name="customerEmail" type="email" value={quoteDraft.customerEmail} onChange={(event) => updateQuoteDraft('customerEmail', event.currentTarget.value)} placeholder="cliente@empresa.com" /></Field>
       <Field label="Produto"><select name="productId" required value={quoteDraft.productId} onChange={(event) => updateQuoteDraft('productId', event.currentTarget.value)}><option value="" disabled>Selecione um produto</option>{eligibleProducts.map((item) => <option value={item.id} key={item.id}>{item.name} · custo {money(productCost(item, products, expenses, activeDreReport, materials))} · estoque {item.stock}</option>)}</select></Field>
       <div className="field-grid"><Field label="Quantidade"><input name="quantity" type="number" min="1" step="1" required value={quoteDraft.quantity} onChange={(event) => updateQuoteDraft('quantity', event.currentTarget.value)} /></Field><Field label="Margem desejada (%)"><input name="margin" type="number" min="0" step="0.1" value={quoteDraft.margin} onChange={(event) => updateQuoteDraft('margin', event.currentTarget.value)} /></Field></div>
+      {draftExceedsStock && (
+        <p className="warning-text" role="alert">Atenção! A quantidade selecionada é superior ao valor em estoque</p>
+      )}
       <Field label="Preço unitário antes do desconto (R$)"><input name="unitPrice" type="number" min="0" step="0.01" required value={quoteDraft.unitPrice} onChange={(event) => updateQuoteDraft('unitPrice', event.currentTarget.value)} /></Field>
       <p className="muted">Preço sugerido (custo + margem): <strong>{money(suggestedUnitPrice)}</strong> <button type="button" className="text-button" onClick={() => updateQuoteDraft('unitPrice', String(suggestedUnitPrice))}>Usar preço sugerido</button></p>
       <div className="field-grid"><Field label="Desconto (%)"><input name="discountPercent" type="number" min="0" max="100" step="0.1" value={quoteDraft.discountPercent} onChange={(event) => updateQuoteDraft('discountPercent', event.currentTarget.value)} /></Field><Field label="Validade"><select name="validityDays" value={quoteDraft.validityDays} onChange={(event) => updateQuoteDraft('validityDays', event.currentTarget.value)}><option value="7">7 dias</option><option value="15">15 dias</option><option value="30">30 dias</option><option value="60">60 dias</option></select></Field></div>
@@ -2319,6 +2370,7 @@ function QuotesPage({ products, materials = [], expenses, quotes, profiles, onRu
     </form></Modal>}
   </>;
 }
+
 
 function SalesPage({ sales }) {
   const total = sales.reduce((sum, sale) => sum + (Number(sale.total) || 0), 0);

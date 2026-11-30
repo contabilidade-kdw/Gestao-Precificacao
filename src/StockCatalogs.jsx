@@ -220,6 +220,7 @@ export function FinishedProductsCatalog({ products, materials, productCost, onRu
       sku: duplicate ? '' : product?.sku || '',
       category: product?.category || '',
       salesUnit: product?.salesUnit || 'un',
+      stock: duplicate ? '0' : String(Number(product?.stock) || 0),
       status: product?.status === 'draft' ? 'draft' : 'active',
     });
     setMaterialRows((previous?.materials || []).map((item) => ({ ...item })));
@@ -269,7 +270,8 @@ export function FinishedProductsCatalog({ products, materials, productCost, onRu
       name: draft.name.trim(), sku: draft.sku.trim(), category: draft.category.trim(),
       salesUnit: draft.salesUnit.trim() || 'un', finishedGood: true,
       status: statusOverride || draft.status, composition, unitCost: totalCost,
-      stock: editing?.duplicate ? 0 : Number(editing?.stock) || 0, margin: Number(editing?.margin) || 30,
+      stock: Math.max(0, Math.floor(Number(draft.stock) || 0)),
+      margin: Number(editing?.margin) || 30,
       rateioEnabled: false, monthlyVolume: Number(editing?.monthlyVolume) || 1,
       description: editing?.description || '',
     };
@@ -280,8 +282,8 @@ export function FinishedProductsCatalog({ products, materials, productCost, onRu
     if (success) closeEditor();
   }
   function exportCatalog() {
-    const rows = [['Nome', 'SKU', 'Unidade de venda', 'Status', 'Custo unitário'], ...visibleProducts.map((item) => [
-      item.name, item.sku || '', item.salesUnit || 'un', item.status === 'inactive' ? 'Inativo' : item.status === 'draft' ? 'Rascunho' : 'Ativo', productCost(item),
+    const rows = [['Nome', 'SKU', 'Unidade de venda', 'Estoque', 'Status', 'Custo unitário'], ...visibleProducts.map((item) => [
+      item.name, item.sku || '', item.salesUnit || 'un', Number(item.stock) || 0, item.status === 'inactive' ? 'Inativo' : item.status === 'draft' ? 'Rascunho' : 'Ativo', productCost(item),
     ])];
     const csv = `\uFEFF${rows.map((row) => row.map((cell) => `"${String(cell ?? '').replace(/"/g, '""')}"`).join(';')).join('\r\n')}`;
     const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
@@ -310,6 +312,7 @@ export function FinishedProductsCatalog({ products, materials, productCost, onRu
           <Field label="Código / SKU"><input value={draft.sku} onChange={(event) => updateDraft('sku', event.currentTarget.value)} /></Field>
           <Field label="Categoria"><input value={draft.category} onChange={(event) => updateDraft('category', event.currentTarget.value)} placeholder="Ex.: Painéis" /></Field>
           <Field label="Unidade de Venda"><input value={draft.salesUnit} onChange={(event) => updateDraft('salesUnit', event.currentTarget.value)} placeholder="un, m²..." /></Field>
+          <Field label="Saldo em Estoque (un.)"><input type="number" min="0" step="1" required value={draft.stock} onChange={(event) => updateDraft('stock', event.currentTarget.value)} /></Field>
         </div>
       </section>
       <section className="composition-block">
@@ -394,7 +397,7 @@ export function FinishedProductsCatalog({ products, materials, productCost, onRu
           const state = product.status === 'inactive' ? 'inactive' : product.status === 'draft' ? 'draft' : 'active';
           return <article className="horizontal-card finished-product-card" key={product.id}>
             <header className="horizontal-card-header">
-              <div className="catalog-title"><strong>{product.name}</strong><span>{product.sku || 'Sem código'} · Venda por {product.salesUnit || 'un'}</span></div>
+              <div className="catalog-title"><strong>{product.name}</strong><span>{product.sku || 'Sem código'} · Venda por {product.salesUnit || 'un'} · Estoque: {quantityLabel(product.stock)} {product.salesUnit || 'un'}</span></div>
               <div className="catalog-status-price">{adjusted && <span className="catalog-status low">Custo alterado no estoque</span>}<span className={`catalog-status ${state}`}>{state === 'active' ? 'Ativo para venda' : state === 'draft' ? 'Rascunho' : 'Inativo'}</span><strong>Custo Total: {money(productCost(product))}</strong></div>
             </header>
             <div className="finished-cost-grid">
