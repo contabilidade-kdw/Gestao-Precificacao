@@ -1,28 +1,31 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  addDoc, adjustProductStock, approveQuote, authenticateDemo, collection, deleteDoc, deleteRejectedQuote, doc, finalizeQuoteSale, getDemoAdmin, getDoc,
-  importStockBatch, isQuoteExpired, listChatContacts, listHistoryActors, listProfiles, onSnapshot, query, resetDemoData,
+  addDoc, adjustProductStock, approveQuote, authenticateDemo, cancelQuoteExceptionally, cancelQuoteOutOfTerm, collection, deleteDoc, deleteRejectedQuote, deleteStockReportProduct, doc, finalizeQuoteSale, getDemoAdmin, getDoc,
+  importStockBatch, importStockReportBatch, isQuoteExpired, listChatContacts, listHistoryActors, listProfiles, listStockReportProducts, onSnapshot, query, resetDemoData,
   cancelSaleInvoice, registerSaleInvoice, rejectQuote, sendChatMessage, where, writeBatch,
   serverTimestamp, setDoc, updateDoc,
 } from './data.js';
 import {
   Activity, ArrowDownToLine, ArrowUpFromLine, BadgeDollarSign, Boxes,
   Ban, Check, CheckCheck, ChevronDown, CircleDollarSign, ClipboardList, Download, FileText,
-  History, LayoutDashboard, LogOut, Mail, MessageCircle, Package, Pencil, Plus, Search, Send, ShieldCheck,
-  RotateCcw, ShoppingCart, Tag, Trash2, Upload, Users, X,
+  History, LayoutDashboard, LogOut, MessageCircle, Package, Pencil, Plus, Search, Send, ShieldCheck,
+  RotateCcw, ShoppingCart, Tag, Trash2, Upload, Users, X, Monitor,
 } from 'lucide-react';
 import { db, demoMode, supabase, supabaseConfigured } from './supabase.js';
 import { parseErpStockFile, parseStockFile, planStockImport } from './stockImport.js';
+import { parseStockMovementReport } from './utils/stockReportParser.js';
 import { parseDreFile } from './dreImport.js';
 import { loadDreAttachment, removeDreAttachment, saveDreAttachment } from './dreAttachments.js';
+import { FinishedProductsCatalog, MaterialsCatalog } from './StockCatalogs.jsx';
 import {
   isInvoiceNumberProvided, isSaleInvoiceCancelled, isSaleInvoiceValidated, isValidInvoiceAccessKey,
 } from './invoiceAccessKey.js';
 
 const screens = [
   { id: 'painel', label: 'Painel de gestão', icon: LayoutDashboard },
-  { id: 'produtos', label: 'Produtos e custos', icon: Package },
-  { id: 'estoque', label: 'Controle de estoque', icon: Boxes },
+  { id: 'produtos', label: 'Estoque produtos acabados', icon: Package },
+  { id: 'cadastro-produto', label: 'Cadastro e composição de custo do produto acabado', navLabel: 'Cadastro e composição', permission: 'produtos', icon: ClipboardList },
+  { id: 'estoque', label: 'Estoque de materiais', icon: Boxes },
   { id: 'orcamentos', label: 'Orçamentos', icon: FileText },
   { id: 'vendas', label: 'Vendas realizadas', icon: ShoppingCart },
   { id: 'faturamento', label: 'Faturamento', icon: BadgeDollarSign },
@@ -33,11 +36,19 @@ const screens = [
 ];
 const permissionScreens = screens;
 const money = (value) => new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(Number(value) || 0);
+const stockQuantityFormatter = new Intl.NumberFormat('pt-BR', { maximumFractionDigits: 4 });
+const stockQuantityLabel = (value) => stockQuantityFormatter.format(Number(value) || 0);
 const dateLabel = (value) => {
   const date = value ? new Date(value) : null;
   return date && !Number.isNaN(date.getTime()) ? date.toLocaleDateString('pt-BR') : '—';
 };
 const dateOnlyValue = (date) => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+const dateFilterValue = (value) => {
+  if (value == null || value === '') return '';
+  if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value)) return value;
+  const date = value && typeof value.toDate === 'function' ? value.toDate() : new Date(value);
+  return date && !Number.isNaN(date.getTime()) ? dateOnlyValue(date) : '';
+};
 const dateOnlyLabel = (value) => {
   const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(value || ''));
   if (!match) return dateLabel(value);
@@ -80,6 +91,189 @@ function Modal({ title, onClose, children, className = '', closeDisabled = false
   return <div className="modal-backdrop" onMouseDown={(event) => !closeDisabled && closeOnBackdrop && event.target === event.currentTarget && onClose()}>
     <section className={`modal ${className}`}><header><h2>{title}</h2>{!hideCloseButton && <button className="icon-button" onClick={onClose} aria-label="Fechar" disabled={closeDisabled}><X size={19} /></button>}</header>{children}</section>
   </div>;
+}
+
+function QuotePreview({ quote, pending = false }) {
+  const discount = `${Number(quote.discountPercent) || 0}% · ${money(quote.discountAmount)}`;
+  const status = quote.exceptionalCancelled ? 'Cancelado excepcionalmente'
+    : quote.outOfTermCancelled ? 'Cancelado fora do prazo'
+      : quote.status === 'effective' ? 'Venda registrada'
+        : quote.status === 'approved' ? 'Aprovado'
+          : quote.status === 'rejected' ? 'Recusado' : 'Pendente de aprovação';
+  return <article className="quote-preview-document">
+    {pending && <div className="quote-preview-watermark" aria-hidden="true">Pendente de aprovação</div>}
+    <div className="quote-preview-content">
+      <header className="quote-preview-header"><strong>ATRATIVA</strong><span>ORÇAMENTO</span></header>
+      <section className="quote-preview-customer"><span>Cliente</span><strong>{quote.customer || '—'}</strong>{quote.customerEmail && <small>{quote.customerEmail}</small>}</section>
+      <div className="quote-preview-details">
+        <div><span>Data do orçamento</span><strong>{dateLabel(quote.createdAt)}</strong></div>
+        <div><span>Válido até</span><strong>{dateOnlyLabel(quote.validUntil)}</strong></div>
+        <div><span>Forma de pagamento</span><strong>{quote.paymentMethod || 'A combinar'}</strong></div>
+        <div><span>Condição de pagamento</span><strong>{quote.paymentTerms || 'A combinar'}</strong></div>
+      </div>
+      <div className="quote-preview-items">
+        <div className="quote-preview-item quote-preview-item-heading"><span>Produto</span><span>Qtd.</span><span>Preço unit.</span><span>Desconto</span><span>Total</span></div>
+        <div className="quote-preview-item"><strong>{quote.productName || '—'}</strong><span>{quote.quantity || 0}</span><span>{money(quote.unitPrice)}</span><span>{discount}</span><strong>{money(quote.total)}</strong></div>
+      </div>
+      <div className="quote-preview-total"><span>Total do orçamento</span><strong>{money(quote.total)}</strong></div>
+      <div className="quote-preview-status"><span>Status</span><strong>{status}</strong>{Number(quote.revisionNumber) > 1 && <small>Revisão {quote.revisionNumber}</small>}</div>
+    </div>
+  </article>;
+}
+
+async function exportQuotePdf(quote, profiles, onRun, sourceScreen = 'orcamentos') {
+  const profileNames = new Map((profiles || []).map((person) => [person.id, person.name || person.email || '']));
+  const quoteCreatorName = quote.createdByName || profileNames.get(quote.createdBy) || '—';
+  const quoteApproverName = quote.approvedByName || profileNames.get(quote.approvedBy) || '—';
+  await onRun(async () => {
+    const { jsPDF } = await import('jspdf');
+    const pdf = new jsPDF({ unit: 'mm', format: 'a4' });
+    const pageWidth = pdf.internal.pageSize.getWidth();
+    const pageHeight = pdf.internal.pageSize.getHeight();
+    const margin = 18;
+    let y = 24;
+
+    pdf.setProperties({ title: `Orçamento - ${quote.customer}`, author: 'Atrativa' });
+    pdf.setFont('helvetica', 'bold');
+    pdf.setFontSize(20);
+    pdf.text('ATRATIVA', margin, y);
+    pdf.setFontSize(12);
+    pdf.text('ORÇAMENTO', pageWidth - margin, y, { align: 'right' });
+    y += 7;
+    pdf.setDrawColor(220, 226, 236);
+    pdf.line(margin, y, pageWidth - margin, y);
+    y += 12;
+
+    const addField = (label, value) => {
+      const labelText = `${label}:`;
+      pdf.setFontSize(9);
+      pdf.setFont('helvetica', 'bold');
+      const valueX = margin + pdf.getTextWidth(labelText) + 4;
+      const valueLines = pdf.splitTextToSize(String(value || '—'), pageWidth - margin - valueX);
+      pdf.text(labelText, margin, y);
+      pdf.setFont('helvetica', 'normal');
+      pdf.text(valueLines, valueX, y);
+      y += Math.max(5, valueLines.length * 5) + 3;
+      if (y > pageHeight - margin - 10) {
+        pdf.addPage();
+        y = margin;
+      }
+    };
+
+    addField('Cliente', quote.customer);
+    if (quote.customerEmail) addField('E-mail', quote.customerEmail);
+    addField('Data do orçamento', dateLabel(quote.createdAt));
+    addField('Válido até', dateOnlyLabel(quote.validUntil));
+    addField('Forma de pagamento', quote.paymentMethod || 'A combinar');
+    addField('Condição de pagamento', quote.paymentTerms || 'A combinar');
+    y += 3;
+
+    const columns = [
+      { label: 'Produto', width: 64 },
+      { label: 'Qtd.', width: 16 },
+      { label: 'Preço unit.', width: 30 },
+      { label: 'Desconto', width: 33 },
+      { label: 'Total', width: 31 },
+    ];
+    const rowValues = [
+      quote.productName,
+      String(quote.quantity),
+      money(quote.unitPrice).replace(/\u00a0/g, ' '),
+      `${Number(quote.discountPercent) || 0}% (${money(quote.discountAmount).replace(/\u00a0/g, ' ')})`,
+      money(quote.total).replace(/\u00a0/g, ' '),
+    ];
+    const rowLines = rowValues.map((value, index) => pdf.splitTextToSize(value, columns[index].width - 4));
+    const rowHeight = Math.max(12, ...rowLines.map((lines) => lines.length * 5 + 6));
+    const drawRow = (lines, height, header = false) => {
+      let x = margin;
+      columns.forEach((column, index) => {
+        if (header) {
+          pdf.setFillColor(243, 246, 251);
+          pdf.rect(x, y, column.width, height, 'F');
+        }
+        pdf.setDrawColor(220, 226, 236);
+        pdf.rect(x, y, column.width, height);
+        pdf.setFont('helvetica', header ? 'bold' : 'normal');
+        pdf.setFontSize(header ? 8 : 9);
+        pdf.setTextColor(52, 64, 84);
+        pdf.text(lines[index], x + 2, y + 5);
+        x += column.width;
+      });
+      y += height;
+    };
+
+    drawRow(columns.map((column) => [column.label]), 9, true);
+    if (y + rowHeight > pageHeight - margin) {
+      pdf.addPage();
+      y = margin;
+    }
+    drawRow(rowLines, rowHeight);
+    y += 12;
+    if (y + 16 > pageHeight - margin) {
+      pdf.addPage();
+      y = margin;
+    }
+    pdf.setFont('helvetica', 'bold');
+    pdf.setFontSize(12);
+    pdf.text(`Total do orçamento: ${money(quote.total).replace(/\u00a0/g, ' ')}`, pageWidth - margin, y, { align: 'right' });
+    y += 9;
+    pdf.setFont('helvetica', 'normal');
+    pdf.setFontSize(9);
+    pdf.text(`Status: ${quote.status === 'effective' ? 'Venda registrada' : 'Aprovado'}`, margin, y);
+    if (Number(quote.revisionNumber) > 1) {
+      pdf.text(`Revisão ${quote.revisionNumber}`, pageWidth - margin, y, { align: 'right' });
+    }
+    y += 9;
+
+    const additionalFields = [
+      ['Criado por', quoteCreatorName],
+      ['Aprovado por', quoteApproverName],
+    ].map(([label, value]) => {
+      const labelText = `${label}:`;
+      pdf.setFont('helvetica', 'bold');
+      pdf.setFontSize(9);
+      const valueX = margin + pdf.getTextWidth(labelText) + 4;
+      return {
+        labelText,
+        valueX,
+        valueLines: pdf.splitTextToSize(String(value || '—'), pageWidth - margin - valueX),
+      };
+    });
+    const additionalInfoHeight = 8 + additionalFields.reduce(
+      (height, field) => height + Math.max(5, field.valueLines.length * 5) + 3,
+      0,
+    );
+    if (y + additionalInfoHeight > pageHeight - margin) {
+      pdf.addPage();
+      y = margin;
+    }
+    pdf.setFont('helvetica', 'bold');
+    pdf.setFontSize(10);
+    pdf.text('Informações Adicionais', margin, y);
+    y += 7;
+    additionalFields.forEach((field) => {
+      pdf.setFont('helvetica', 'bold');
+      pdf.setFontSize(9);
+      pdf.text(field.labelText, margin, y);
+      pdf.setFont('helvetica', 'normal');
+      pdf.text(field.valueLines, field.valueX, y);
+      y += Math.max(5, field.valueLines.length * 5) + 3;
+    });
+
+    const safeCustomer = String(quote.customer || 'cliente')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-z0-9]+/gi, '-')
+      .replace(/^-|-$/g, '')
+      .toLowerCase() || 'cliente';
+    pdf.save(`orcamento-${safeCustomer}.pdf`);
+  }, undefined, {
+    action: 'export',
+    entity: 'quote',
+    entityId: quote.id,
+    sourceScreen,
+    summary: `Exportou em PDF o orçamento de ${quote.customer}.`,
+  });
 }
 
 function AuthScreen({ onDemoLogin }) {
@@ -157,6 +351,8 @@ function App() {
   const [loading, setLoading] = useState(true);
   const [screen, setScreen] = useState('painel');
   const [products, setProducts] = useState([]);
+  const [materials, setMaterials] = useState([]);
+  const [materialMovements, setMaterialMovements] = useState([]);
   const [expenses, setExpenses] = useState([]);
   const [auditLogs, setAuditLogs] = useState([]);
   const [dreReports, setDreReports] = useState([]);
@@ -164,6 +360,8 @@ function App() {
   const [quotes, setQuotes] = useState([]);
   const [sales, setSales] = useState([]);
   const [movements, setMovements] = useState([]);
+  const [stockReportMovements, setStockReportMovements] = useState([]);
+  const [stockReportProducts, setStockReportProducts] = useState([]);
   const [profiles, setProfiles] = useState([]);
   const [unreadMessages, setUnreadMessages] = useState([]);
   const [onlineUserIds, setOnlineUserIds] = useState([]);
@@ -207,8 +405,11 @@ function App() {
     if (!user || !profile?.active) return undefined;
     const refs = {
       products: collection(db, 'products'), expenses: collection(db, 'expenses'),
+      materials: collection(db, 'materials'), materialMovements: collection(db, 'materialMovements'),
       quotes: collection(db, 'quotes'), sales: collection(db, 'sales'),
       stockMovements: collection(db, 'stockMovements'), profiles: collection(db, 'profiles'),
+      stockReportMovements: collection(db, 'stockReportMovements'),
+      stockReportProducts: collection(db, 'stockReportProducts'),
       dreReports: collection(db, 'dreReports'), dreSettings: collection(db, 'dreSettings'),
       auditLogs: collection(db, 'auditLogs'),
     };
@@ -216,10 +417,14 @@ function App() {
     const canSee = (key) => profile.role === 'admin' || profile.permissions?.includes(key);
     const unsubscribers = [
       watch(refs.products, setProducts, ['produtos', 'estoque', 'orcamentos', 'vendas', 'painel'].some(canSee)),
+      watch(refs.materials, setMaterials, canSee('estoque') || canSee('produtos') || canSee('orcamentos') || canSee('painel')),
+      watch(refs.materialMovements, setMaterialMovements, canSee('estoque')),
       watch(refs.expenses, setExpenses, canSee('produtos') || canSee('estoque') || canSee('orcamentos') || canSee('painel')),
       watch(refs.quotes, setQuotes, canSee('orcamentos') || canSee('painel') || canSee('historico')),
       watch(refs.sales, setSales, canSee('vendas') || canSee('faturamento') || canSee('painel') || canSee('historico')),
       watch(refs.stockMovements, setMovements, canSee('estoque') || canSee('painel') || canSee('historico')),
+      watch(refs.stockReportMovements, setStockReportMovements, canSee('estoque')),
+      watch(refs.stockReportProducts, setStockReportProducts, canSee('estoque')),
       watch(refs.profiles, setProfiles, profile.role === 'admin'),
       watch(refs.dreReports, setDreReports, canSee('despesas') || canSee('produtos') || canSee('painel')),
       watch(refs.dreSettings, setDreSettings, canSee('despesas') || canSee('produtos') || canSee('painel')),
@@ -301,9 +506,9 @@ function App() {
   }, [user?.uid, profile?.active, profile?.role, profile?.permissions]);
 
   const allowed = useMemo(() => profile?.role === 'admin' ? screens.map((item) => item.id) : profile?.active ? profile.permissions || [] : [], [profile]);
-  const visibleScreens = screens.filter((item) => allowed.includes(item.id));
+  const visibleScreens = screens.filter((item) => allowed.includes(item.permission || item.id));
   useEffect(() => {
-    if (visibleScreens.length && !allowed.includes(screen)) setScreen(visibleScreens[0].id);
+    if (visibleScreens.length && !visibleScreens.some((item) => item.id === screen)) setScreen(visibleScreens[0].id);
   }, [allowed, screen, visibleScreens]);
 
   async function logout() {
@@ -355,19 +560,25 @@ function App() {
   }
   const activeDreReportId = dreSettings.find((item) => item.id === 'active')?.reportId || '';
   const activeDreReport = dreReports.find((item) => item.id === activeDreReportId) || null;
-  const sharedProps = { products, expenses, quotes, sales, movements, profiles, auditLogs, profile, user, onRun: run, dreReports, activeDreReport, activeDreReportId, unreadMessages, onlineUserIds };
+  const sharedProps = {
+    products, materials, materialMovements, expenses, quotes, sales, movements, stockReportMovements,
+    stockReportProducts, profiles, auditLogs, profile, user, onRun: run, dreReports, activeDreReport,
+    activeDreReportId, unreadMessages, onlineUserIds,
+    productCost: (product) => productCost(product, products, expenses, activeDreReport, materials),
+  };
   return <div className="app-shell">
     <aside className="sidebar">
 
       <div className="nav-caption">MENU PRINCIPAL</div>
-      <nav>{visibleScreens.map(({ id, label, icon: Icon }) => <button key={id} className={`nav-item ${screen === id ? 'selected' : ''}`} onClick={() => setScreen(id)}><Icon size={18} /><span>{label}</span>{id === 'orcamentos' && quotes.filter((quote) => quote.status !== 'effective').length > 0 && <span className="nav-count">{quotes.filter((quote) => quote.status !== 'effective').length}</span>}{id === 'chat' && unreadMessages.length > 0 && <span className="chat-nav-unread-dot" role="img" aria-label="Mensagens não lidas" title="Mensagens não lidas" />}</button>)}</nav>
+      <nav>{visibleScreens.map(({ id, label, navLabel, icon: Icon }) => <button key={id} className={`nav-item ${id === 'cadastro-produto' ? 'composition-nav-item' : ''} ${screen === id ? 'selected' : ''}`} onClick={() => setScreen(id)}><Icon size={18} /><span>{navLabel || label}</span>{id === 'orcamentos' && quotes.filter((quote) => quote.status !== 'effective' && !quote.exceptionalCancelled).length > 0 && <span className="nav-count">{quotes.filter((quote) => quote.status !== 'effective' && !quote.exceptionalCancelled).length}</span>}{id === 'chat' && unreadMessages.length > 0 && <span className="chat-nav-unread-dot" role="img" aria-label="Mensagens não lidas" title="Mensagens não lidas" />}</button>)}</nav>
       <div className="sidebar-bottom"><div className="user-chip"><div className="avatar">{(profile.name || user.email || 'U').charAt(0).toUpperCase()}</div><div className="user-details"><strong>{profile.name || user.email}</strong><small>{profile.role === 'admin' ? 'Administrador' : profile.role === 'analyst' ? 'Analista' : 'Usuário autorizado'}</small></div><button className="icon-button logout" title="Sair" onClick={logout}><LogOut size={17} /></button></div></div>
     </aside>
-    <main className="main-area"><header className="topbar"><div><p className="breadcrumb">Atrativa <span>/</span> {currentScreen?.label}</p><h1>{currentScreen?.label}</h1></div><div className="topbar-meta"><span className="live-dot" />{demoMode ? 'Demonstração local' : 'Dados sincronizados'}<ChevronDown size={15} /></div></header>
+    <main className="main-area"><header className={`topbar ${screen === 'cadastro-produto' ? 'composition-topbar' : ''}`}><div><p className="breadcrumb">Atrativa <span>/</span> {currentScreen?.label}</p><h1>{currentScreen?.label}</h1></div><div className="topbar-meta"><span className="live-dot" />{demoMode ? 'Demonstração local' : 'Dados sincronizados'}<ChevronDown size={15} /></div></header>
       {demoMode && <div className="demo-banner"><span>Modo demonstração · os dados ficam salvos somente neste navegador.</span><button className="text-button" onClick={() => { if (window.confirm('Restaurar os dados de exemplo? Isso substituirá os dados locais atuais.')) resetDemoData(); }}>Restaurar dados de exemplo</button></div>}
       {error && <div className="alert-error"><span>{error}</span><button onClick={() => setError('')} aria-label="Fechar"><X size={16} /></button></div>}
-      <div className="page-content">{screen === 'painel' && <Dashboard {...sharedProps} />}
-        {screen === 'produtos' && <ProductsPage {...sharedProps} />}
+      <div className="page-content"><FinishedProductsCatalog {...sharedProps} screen={screen} onScreenChange={setScreen} />
+        {screen === 'painel' && <Dashboard {...sharedProps} />}
+        {screen === 'produtos' && <ProductsPage {...sharedProps} hideProductCatalog />}
         {screen === 'estoque' && <StockPage {...sharedProps} />}
         {screen === 'orcamentos' && <QuotesPage {...sharedProps} />}
         {screen === 'vendas' && <SalesPage {...sharedProps} />}
@@ -381,12 +592,12 @@ function App() {
   </div>;
 }
 
-function Dashboard({ products, expenses, quotes, sales, activeDreReport }) {
+function Dashboard({ products, materials = [], expenses, quotes, sales, activeDreReport }) {
   const [belowCostOnly, setBelowCostOnly] = useState(false);
   const belowCostSales = sales.filter((sale) => Number(sale.unitPrice) < Number(sale.unitCost));
   const filteredSales = (belowCostOnly ? belowCostSales : sales)
     .slice().sort((a, b) => timeValue(b.createdAt) - timeValue(a.createdAt));
-  const stockValue = products.reduce((sum, product) => sum + (Number(product.stock) || 0) * productCost(product, products, expenses, activeDreReport), 0);
+  const stockValue = products.reduce((sum, product) => sum + (Number(product.stock) || 0) * productCost(product, products, expenses, activeDreReport, materials), 0);
   const totalSold = sales.reduce((sum, sale) => sum + (Number(sale.total) || 0), 0);
   const effective = quotes.filter((quote) => quote.status === 'effective').length;
   const pending = quotes.filter((quote) => ['pending', 'approved'].includes(quote.status)).length;
@@ -444,7 +655,7 @@ function HistoryPage({ auditLogs, movements, quotes, sales, profiles }) {
       id: `quote-${item.id}`, createdAt: item.createdAt,
       actorId: item.createdBy, actorName: item.createdByName || profileNames.get(item.createdBy) || '',
       type: 'Orçamento',
-      summary: `Orçamento criado para ${item.customer} · ${item.quantity} un. de ${item.productName} · ${item.status === 'effective' ? 'venda registrada' : item.status === 'approved' ? 'aprovado' : item.status === 'rejected' ? 'recusado' : 'em aberto'}`,
+      summary: `Orçamento criado para ${item.customer} · ${item.quantity} un. de ${item.productName} · ${item.exceptionalCancelled ? 'cancelado excepcionalmente' : item.status === 'effective' ? 'venda registrada' : item.status === 'approved' ? 'aprovado' : item.status === 'rejected' ? 'recusado' : 'em aberto'}`,
     })),
     ...(sales || []).map((item) => ({
       id: `sale-${item.id}`, createdAt: item.createdAt,
@@ -760,7 +971,7 @@ function SalesTable({ sales, empty = 'Nenhum registro.' }) {
   </tbody></table></div>;
 }
 
-function ProductsPage({ products, expenses, onRun, activeDreReport, user, profile }) {
+function ProductsPage({ products, materials = [], expenses, onRun, activeDreReport, user, profile, hideProductCatalog = false }) {
   const [newProductDraft, setNewProductDraft] = useState(readProductDraft);
   const [modal, setModal] = useState(() => sessionStorage.getItem(productDraftStorageKey) !== null);
   const [expenseModal, setExpenseModal] = useState(false);
@@ -833,12 +1044,14 @@ function ProductsPage({ products, expenses, onRun, activeDreReport, user, profil
     if (!window.confirm(`Excluir a despesa "${expense.name}"?`)) return;
     await onRun(() => deleteDoc(doc(db, 'expenses', expense.id)), undefined, { action: 'delete', entity: 'expense', entityId: expense.id, sourceScreen: 'produtos', summary: `Excluiu a despesa "${expense.name}".` });
   }
-  const updatedProducts = products.map((product) => ({ ...product, unitCost: productCost(product, products, expenses, activeDreReport) }));
-  return <><div className="action-row"><div><h2>Produtos cadastrados</h2><p className="muted">Composição do custo unitário e despesas rateadas.</p></div><div className="button-group"><button className="secondary-button" onClick={() => { setEditingExpense(null); setExpenseModal(true); }}><CircleDollarSign size={16} /> Despesas indiretas</button><button className="primary-button" onClick={openNewProductModal}><Plus size={17} /> Novo produto</button></div></div>
-    <div className="cost-note"><BadgeDollarSign size={19} /><p><strong>Como funciona o rateio:</strong> despesas manuais selecionadas e contas indiretas habilitadas do DRE são distribuídas entre os produtos habilitados, proporcionalmente ao custo direto mensal estimado (custo direto × volume mensal). O custo unitário inclui a parcela alocada. Contas diretas do DRE ficam visíveis para conferência e não são somadas automaticamente aos custos cadastrados por produto.</p></div>
+  const updatedProducts = products.map((product) => ({ ...product, unitCost: productCost(product, products, expenses, activeDreReport, materials) }));
+  return <>{hideProductCatalog
+    ? <div className="action-row"><div><h2>Custos operacionais e indiretos</h2><p className="muted">Despesas usadas no rateio dos custos dos produtos acabados.</p></div><button className="secondary-button" onClick={() => { setEditingExpense(null); setExpenseModal(true); }}><CircleDollarSign size={16} /> Despesas indiretas</button></div>
+    : <div className="action-row"><div><h2>Produtos cadastrados</h2><p className="muted">Composição do custo unitário e despesas rateadas.</p></div><div className="button-group"><button className="secondary-button" onClick={() => { setEditingExpense(null); setExpenseModal(true); }}><CircleDollarSign size={16} /> Despesas indiretas</button><button className="primary-button" onClick={openNewProductModal}><Plus size={17} /> Novo produto</button></div></div>}
+    {!hideProductCatalog && <><div className="cost-note"><BadgeDollarSign size={19} /><p><strong>Como funciona o rateio:</strong> despesas manuais selecionadas e contas indiretas habilitadas do DRE são distribuídas entre os produtos habilitados, proporcionalmente ao custo direto mensal estimado (custo direto × volume mensal). O custo unitário inclui a parcela alocada. Contas diretas do DRE ficam visíveis para conferência e não são somadas automaticamente aos custos cadastrados por produto.</p></div>
     <section className="panel table-panel"><div className="table-wrap"><table><thead><tr><th>Produto</th><th>Estoque</th><th>Composição direta</th><th>Rateio / un.</th><th>Custo unitário</th><th>Preço sugerido</th><th></th></tr></thead><tbody>
-      {updatedProducts.map((item) => { const share = Number(item.unitCost) - directCost(item); return <tr key={item.id}><td><strong>{item.name}</strong><small className="table-sub">{item.sku || 'Sem código'}</small></td><td>{item.stock} un.</td><td>{money(directCost(item))}</td><td>{item.rateioEnabled ? money(share) : '—'}</td><td><strong>{money(item.unitCost)}</strong></td><td><span className="price-pill">{money(Number(item.unitCost) * (1 + Number(item.margin || 0) / 100))}</span></td><td><div className="button-group"><button className="icon-button" title="Editar produto" aria-label={`Editar ${item.name}`} onClick={() => { setEditingProduct(item); setModal(true); }}><Pencil size={15} /></button><button className="text-button danger-text" onClick={() => removeProduct(item)}>Excluir</button></div></td></tr>; })}
-    </tbody></table>{!products.length && <div className="empty-state"><Package size={26} /><p>Cadastre seu primeiro produto para compor os custos.</p></div>}</div></section>
+      {updatedProducts.map((item) => { const share = Number(item.unitCost) - directCost(item, materials); return <tr key={item.id}><td><strong>{item.name}</strong><small className="table-sub">{item.sku || 'Sem código'}</small></td><td>{item.stock} un.</td><td>{money(directCost(item, materials))}</td><td>{item.rateioEnabled ? money(share) : '—'}</td><td><strong>{money(item.unitCost)}</strong></td><td><span className="price-pill">{money(Number(item.unitCost) * (1 + Number(item.margin || 0) / 100))}</span></td><td><div className="button-group"><button className="icon-button" title="Editar produto" aria-label={`Editar ${item.name}`} onClick={() => { setEditingProduct(item); setModal(true); }}><Pencil size={15} /></button><button className="text-button danger-text" onClick={() => removeProduct(item)}>Excluir</button></div></td></tr>; })}
+    </tbody></table>{!products.length && <div className="empty-state"><Package size={26} /><p>Cadastre seu primeiro produto para compor os custos.</p></div>}</div></section></>}
     <section className="panel expense-panel"><div className="panel-heading"><div><h2>Despesas indiretas</h2><p className="muted">Despesas manuais e valores indiretos do DRE selecionados para rateio.</p></div><strong className="expense-total">{money(allocatedExpenses)} <small>média mensal incluída no rateio</small></strong></div>
       {expenses.length ? <div className="expense-list">{expenses.map((expense) => <div className="expense-row" key={expense.id}><div><strong>{expense.name}</strong><small>{expense.includedInAllocation ? 'Rateio ativo' : 'Fora do rateio'}</small></div><strong>{money(expense.amount)}</strong><button className={`switch ${expense.includedInAllocation ? 'on' : ''}`} onClick={() => toggleExpense(expense)} aria-label="Alternar inclusão no rateio"><span /></button><button className="icon-button" title="Editar despesa" aria-label={`Editar ${expense.name}`} onClick={() => { setEditingExpense(expense); setExpenseModal(true); }}><Pencil size={14} /></button><button className="icon-button danger-text" title="Excluir despesa" aria-label={`Excluir ${expense.name}`} onClick={() => removeExpense(expense)}><X size={15} /></button></div>)}</div> : <p className="muted">Nenhuma despesa cadastrada.</p>}
     </section>
@@ -847,7 +1060,7 @@ function ProductsPage({ products, expenses, onRun, activeDreReport, user, profil
         {dreAccounts.map((account) => <tr key={account.code}><td>{account.code}</td><td><strong>{account.name}</strong></td><td>{dreTypeLabel(account.type)}</td><td>{money(account.monthlyAverage)}</td><td>{account.type === 'indirect' && account.includedInAllocation ? <span className="regular-tag">Incluída</span> : '—'}</td></tr>)}
       </tbody></table></div> : <p className="muted dre-empty">{activeDreReport ? 'O relatório ativo não contém contas detalhadas.' : 'Nenhum DRE selecionado para consulta.'}</p>}
     </section>
-    {modal && <Modal title={editingProduct ? 'Editar produto e custos' : 'Cadastrar produto'} onClose={closeProductModal} closeOnBackdrop={Boolean(editingProduct)} hideCloseButton={!editingProduct}><form className="modal-form" onSubmit={saveProduct} onChange={!editingProduct ? persistNewProductDraft : undefined}>
+    {modal && !hideProductCatalog && <Modal title={editingProduct ? 'Editar produto e custos' : 'Cadastrar produto'} onClose={closeProductModal} closeOnBackdrop={Boolean(editingProduct)} hideCloseButton={!editingProduct}><form className="modal-form" onSubmit={saveProduct} onChange={!editingProduct ? persistNewProductDraft : undefined}>
       <Field label="Nome do produto"><input name="name" required defaultValue={editingProduct ? editingProduct.name || '' : newProductDraft.name} /></Field><div className="field-grid"><Field label="Código / SKU"><input name="sku" defaultValue={editingProduct ? editingProduct.sku || '' : newProductDraft.sku} /></Field>{!editingProduct && <Field label="Estoque inicial (un.)"><input name="stock" type="number" min="0" step="1" defaultValue={newProductDraft.stock} required /></Field>}</div>
       <Field label="Descrição"><input name="description" defaultValue={editingProduct ? editingProduct.description || '' : newProductDraft.description} /></Field><div className="form-section-label">Composição do custo unitário</div>
       <div className="field-grid two"><Field label="Matéria-prima / compra (R$)"><input name="purchaseCost" type="number" min="0" step="0.01" defaultValue={editingProduct ? editingProduct.purchaseCost ?? 0 : newProductDraft.purchaseCost} /></Field><Field label="Mão de obra (R$)"><input name="laborCost" type="number" min="0" step="0.01" defaultValue={editingProduct ? editingProduct.laborCost ?? 0 : newProductDraft.laborCost} /></Field><Field label="Embalagem (R$)"><input name="packagingCost" type="number" min="0" step="0.01" defaultValue={editingProduct ? editingProduct.packagingCost ?? 0 : newProductDraft.packagingCost} /></Field><Field label="Outros custos diretos (R$)"><input name="otherCost" type="number" min="0" step="0.01" defaultValue={editingProduct ? editingProduct.otherCost ?? 0 : newProductDraft.otherCost} /></Field></div>
@@ -858,27 +1071,50 @@ function ProductsPage({ products, expenses, onRun, activeDreReport, user, profil
   </>;
 }
 
-function directCost(product) {
+function directCost(product, materials = []) {
+  if (product.composition) {
+    const compositionMaterials = Array.isArray(product.composition.materials) ? product.composition.materials : [];
+    const compositionCosts = Array.isArray(product.composition.costs) ? product.composition.costs : [];
+    const materialCost = compositionMaterials.reduce((sum, row) => {
+      const material = materials.find((item) => item.id === row?.materialId);
+      return sum + (Number(row?.quantity) || 0) * Number(material?.unitCost ?? row?.unitCost ?? 0);
+    }, 0);
+    const otherCosts = compositionCosts.reduce((sum, item) => sum + (Number(item?.amount) || 0), 0);
+    return materialCost + otherCosts;
+  }
   return ['purchaseCost', 'laborCost', 'packagingCost', 'otherCost'].reduce((sum, key) => sum + (Number(product[key]) || 0), 0);
 }
 
-function productCost(product, products, expenses, dreReport) {
-  const baseCost = directCost(product);
-  if (!product.rateioEnabled || Number(product.monthlyVolume) <= 0) return baseCost;
+function productCost(product, products, expenses, dreReport, materials = []) {
+  const baseCost = directCost(product, materials);
+  if (product.status === 'inactive' || product.status === 'draft'
+    || !product.rateioEnabled || Number(product.monthlyVolume) <= 0) return baseCost;
   const manualExpenses = expenses.filter((item) => item.includedInAllocation).reduce((sum, item) => sum + (Number(item.amount) || 0), 0);
   const dreExpenses = (dreReport?.accounts || [])
     .filter((item) => item.type === 'indirect' && item.includedInAllocation)
     .reduce((sum, item) => sum + (Number(item.monthlyAverage) || 0), 0);
   const totalExpenses = manualExpenses + dreExpenses;
-  const totalWeight = products.filter((item) => item.rateioEnabled && Number(item.monthlyVolume) > 0)
-    .reduce((sum, item) => sum + directCost(item) * Number(item.monthlyVolume), 0);
+  const totalWeight = products.filter((item) => item.status !== 'inactive' && item.status !== 'draft' && item.rateioEnabled && Number(item.monthlyVolume) > 0)
+    .reduce((sum, item) => sum + directCost(item, materials) * Number(item.monthlyVolume), 0);
   return baseCost + (totalWeight > 0 ? totalExpenses * baseCost / totalWeight : 0);
 }
 
 const STOCK_IMPORT_CHUNK_SIZE = 200;
+const STOCK_REPORT_PRODUCT_CHUNK_SIZE = 200;
+const STOCK_REPORT_MOVEMENT_CHUNK_SIZE = 400;
 
-function StockPage({ products, expenses, movements, onRun, user, profile, activeDreReport }) {
+function StockPage({ products, materials = [], materialMovements = [], expenses, movements, stockReportMovements, stockReportProducts, onRun, user, profile, activeDreReport }) {
   const [modal, setModal] = useState(false);
+  const [manualProductModal, setManualProductModal] = useState(false);
+  const [stockProductDetail, setStockProductDetail] = useState(null);
+  const [stockReportProductDetail, setStockReportProductDetail] = useState(null);
+  const [stockProductPickerOpen, setStockProductPickerOpen] = useState(false);
+  const [stockProductPickerId, setStockProductPickerId] = useState('');
+  const [stockProductPickerType, setStockProductPickerType] = useState('catalog');
+  const [deleteProductCandidate, setDeleteProductCandidate] = useState(null);
+  const [summaryPeriod, setSummaryPeriod] = useState('month');
+  const [customPeriodStart, setCustomPeriodStart] = useState(`${dateOnlyValue(new Date()).slice(0, 7)}-01`);
+  const [customPeriodEnd, setCustomPeriodEnd] = useState(dateOnlyValue(new Date()));
   const [importModal, setImportModal] = useState(false);
   const [importFile, setImportFile] = useState(null);
   const [importRows, setImportRows] = useState([]);
@@ -889,8 +1125,27 @@ function StockPage({ products, expenses, movements, onRun, user, profile, active
   const [importProgress, setImportProgress] = useState('');
   const [completedProductIds, setCompletedProductIds] = useState([]);
   const [importBusy, setImportBusy] = useState(false);
+  const [reportModal, setReportModal] = useState(false);
+  const [reportFile, setReportFile] = useState(null);
+  const [reportData, setReportData] = useState(null);
+  const [reportProductCounts, setReportProductCounts] = useState({ new: 0, updated: 0 });
+  const [reportMaterialCounts, setReportMaterialCounts] = useState({ new: 0, updated: 0 });
+  const [reportError, setReportError] = useState('');
+  const [reportStatus, setReportStatus] = useState('');
+  const [reportProgress, setReportProgress] = useState('');
+  const [reportBusy, setReportBusy] = useState(false);
   const fileInput = useRef(null);
   const erpFileInput = useRef(null);
+  const reportFileInput = useRef(null);
+  const [reportMovementFilter, setReportMovementFilter] = useState('');
+  const [reportCodeFilter, setReportCodeFilter] = useState('');
+  const [reportOriginFilter, setReportOriginFilter] = useState('');
+  const [reportProductFilter, setReportProductFilter] = useState('');
+  const [reportDateFrom, setReportDateFrom] = useState('');
+  const [reportDateTo, setReportDateTo] = useState('');
+  const [movementTypeFilter, setMovementTypeFilter] = useState('');
+  const [movementValueFrom, setMovementValueFrom] = useState('');
+  const [movementValueTo, setMovementValueTo] = useState('');
   const importPlan = planStockImport(products, importRows);
   const completedProducts = new Set(completedProductIds);
   const remainingGroups = importPlan.groups.filter((group) => !completedProducts.has(group.product.id));
@@ -898,9 +1153,320 @@ function StockPage({ products, expenses, movements, onRun, user, profile, active
     .filter((group) => completedProducts.has(group.product.id))
     .reduce((sum, group) => sum + group.lineCount, 0);
   const previewGroups = importPlan.groups.slice(0, 100);
+  const reportProductByCode = useMemo(
+    () => new Map(stockReportProducts.map((item) => [item.code, item])),
+    [stockReportProducts],
+  );
+  const productNameBySku = useMemo(
+    () => new Map(products.filter((item) => item.sku).map((item) => [item.sku, item.name])),
+    [products],
+  );
+  const productIdBySku = useMemo(
+    () => new Map(products.filter((item) => item.sku).map((item) => [item.sku, item.id])),
+    [products],
+  );
+  const productIdByName = useMemo(
+    () => new Map(products.filter((item) => item.name).map((item) => [String(item.name).trim().toLocaleLowerCase('pt-BR'), item.id])),
+    [products],
+  );
+  const productById = useMemo(() => new Map(products.map((item) => [item.id, item])), [products]);
+  const materialById = useMemo(() => new Map(materials.map((item) => [item.id, item])), [materials]);
+  const allMovements = useMemo(() => [
+    ...movements.map((item) => {
+      const product = productById.get(item.productId);
+      const isEntry = item.type === 'in';
+      return {
+        id: `manual-${item.id}`,
+        sourceType: 'Manual',
+        productId: item.productId || productIdByName.get(String(item.productName || '').trim().toLocaleLowerCase('pt-BR')),
+        movementType: isEntry ? 'in' : 'out',
+        date: dateFilterValue(item.createdAt),
+        sortValue: timeValue(item.createdAt),
+        code: product?.sku || '',
+        productName: item.productName || product?.name || '',
+        origin: item.reason || (item.type === 'sale' ? 'Venda realizada' : ''),
+        purpose: '',
+        document: '',
+        entryQuantity: isEntry ? Number(item.quantity) || 0 : 0,
+        entryValue: null,
+        exitQuantity: isEntry ? 0 : Number(item.quantity) || 0,
+        exitValue: null,
+        balanceQuantity: null,
+      };
+    }),
+    ...stockReportMovements.map((item) => {
+      const hasEntry = Number(item.entryQuantity) > 0;
+      const productName = reportProductByCode.get(item.productCode)?.description
+        || productNameBySku.get(item.productCode)
+        || '';
+      return {
+        ...item,
+        id: `import-${item.id}`,
+        sourceType: 'Importação',
+        productId: productIdBySku.get(item.productCode)
+          || productIdByName.get(productName.trim().toLocaleLowerCase('pt-BR')),
+        movementType: hasEntry ? 'in' : 'out',
+        code: item.productCode,
+        productName,
+        origin: item.origin || '',
+        sortValue: new Date(`${item.date}T00:00:00`).getTime(),
+      };
+    }),
+    ...materialMovements.map((item) => {
+      const material = materialById.get(item.materialId);
+      const isEntry = item.type === 'in';
+      const isExit = item.type === 'out';
+      return {
+        id: `material-${item.id}`,
+        sourceType: item.type === 'create' ? 'Cadastro' : item.type === 'import' ? 'Importação' : 'Material',
+        materialMovement: true,
+        movementType: item.type,
+        date: dateFilterValue(item.createdAt),
+        sortValue: timeValue(item.createdAt),
+        code: material?.sku || '',
+        productName: item.materialName || material?.name || '',
+        origin: item.reason || '',
+        purpose: '',
+        document: '',
+        entryQuantity: isEntry ? Number(item.quantity) || 0 : 0,
+        entryValue: null,
+        exitQuantity: isExit ? Number(item.quantity) || 0 : 0,
+        exitValue: null,
+        balanceQuantity: item.type === 'import' ? Number(item.quantity) || 0 : null,
+        quantityUnit: material?.unit || '',
+      };
+    }),
+  ], [movements, stockReportMovements, materialMovements, productById, materialById, productIdByName, productIdBySku, reportProductByCode, productNameBySku]);
+  const filteredMovements = useMemo(() => {
+    const movementTerm = reportMovementFilter;
+    const codeTerm = reportCodeFilter.trim().toLocaleLowerCase('pt-BR');
+    const originTerm = reportOriginFilter.trim().toLocaleLowerCase('pt-BR');
+    const productTerm = reportProductFilter.trim().toLocaleLowerCase('pt-BR');
+    const minValue = movementValueFrom === '' ? null : Number(movementValueFrom);
+    const maxValue = movementValueTo === '' ? null : Number(movementValueTo);
+    return allMovements.filter((item) => {
+      const movementAmount = item.movementType === 'in' ? item.entryValue : item.exitValue;
+      return (!movementTerm || item.movementType === movementTerm)
+        && (!movementTypeFilter || item.sourceType === movementTypeFilter)
+        && (!codeTerm || String(item.code || '').toLocaleLowerCase('pt-BR').includes(codeTerm))
+        && (!originTerm || `${item.origin || ''} ${item.purpose || ''}`.toLocaleLowerCase('pt-BR').includes(originTerm))
+        && (!productTerm || item.productName.toLocaleLowerCase('pt-BR').includes(productTerm))
+        && (!reportDateFrom || item.date >= reportDateFrom)
+        && (!reportDateTo || item.date <= reportDateTo)
+        && ((minValue === null && maxValue === null)
+          || (movementAmount !== null && (minValue === null || Number(movementAmount) >= minValue)
+            && (maxValue === null || Number(movementAmount) <= maxValue)));
+    });
+  }, [allMovements, reportMovementFilter, movementTypeFilter, reportCodeFilter, reportOriginFilter, reportProductFilter, reportDateFrom, reportDateTo, movementValueFrom, movementValueTo]);
+  const orderedMovements = useMemo(
+    () => filteredMovements.slice().sort((a, b) => b.sortValue - a.sortValue),
+    [filteredMovements],
+  );
+  const today = dateOnlyValue(new Date());
+  const summaryPeriodStart = summaryPeriod === 'today'
+    ? today
+    : summaryPeriod === '7days'
+      ? dateOnlyValue(new Date(new Date().getFullYear(), new Date().getMonth(), new Date().getDate() - 6))
+      : summaryPeriod === 'month'
+        ? `${today.slice(0, 7)}-01`
+        : summaryPeriod === 'year'
+          ? `${today.slice(0, 4)}-01-01`
+          : summaryPeriod === 'custom' ? customPeriodStart : '';
+  const summaryPeriodEnd = summaryPeriod === 'custom' ? customPeriodEnd : summaryPeriod === 'all' ? '' : today;
+  const stockSummaryMovements = allMovements.filter((item) => !item.materialMovement && (summaryPeriod === 'all'
+    || (Boolean(item.date)
+      && (!summaryPeriodStart || item.date >= summaryPeriodStart)
+      && (!summaryPeriodEnd || item.date <= summaryPeriodEnd))));
+  const entryValueTotal = stockSummaryMovements.reduce((sum, item) => sum + (Number(item.entryValue) || 0), 0);
+  const entryQuantityTotal = stockSummaryMovements.reduce((sum, item) => sum + (Number(item.entryQuantity) || 0), 0);
+  const exitValueTotal = stockSummaryMovements.reduce((sum, item) => sum + (Number(item.exitValue) || 0), 0);
+  const exitQuantityTotal = stockSummaryMovements.reduce((sum, item) => sum + (Number(item.exitQuantity) || 0), 0);
+  const currentStockQuantity = products.reduce((sum, item) => sum + (Number(item.stock) || 0), 0);
+  const currentStockValue = products.reduce(
+    (sum, item) => sum + (Number(item.stock) || 0) * productCost(item, products, expenses, activeDreReport, materials),
+    0,
+  );
+  const hasReportFilters = reportMovementFilter || reportCodeFilter || reportOriginFilter || reportProductFilter
+    || reportDateFrom || reportDateTo || movementTypeFilter || movementValueFrom || movementValueTo;
+  const visibleStockProducts = products.filter(
+    (product) => String(product.name || '').trim().toLocaleLowerCase('pt-BR') !== 'painel acm',
+  );
+  const stockAdjustmentProducts = products.slice().sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'pt-BR'));
+  function openMovementProductEditor(item) {
+    if (item.materialMovement) return;
+    if (item.sourceType === 'Importação') {
+      const reportProduct = reportProductByCode.get(item.code);
+      if (reportProduct) {
+        setStockReportProductDetail(reportProduct);
+        return;
+      }
+      setStockProductPickerType('report');
+      setStockProductPickerId('');
+      setStockProductPickerOpen(true);
+      return;
+    }
+    const product = productById.get(item.productId);
+    if (product) {
+      setStockProductDetail(product);
+      return;
+    }
+    setStockProductPickerType('catalog');
+    setStockProductPickerId('');
+    setStockProductPickerOpen(true);
+  }
+  function openSelectedStockProduct() {
+    const options = stockProductPickerType === 'report' ? stockReportProducts : stockAdjustmentProducts;
+    const product = options.find((item) => item.id === stockProductPickerId);
+    if (!product) return;
+    setStockProductPickerOpen(false);
+    if (stockProductPickerType === 'report') setStockReportProductDetail(product);
+    else setStockProductDetail(product);
+  }
+  async function saveStockProduct(event) {
+    event.preventDefault();
+    if (!stockProductDetail) return;
+    const data = new FormData(event.currentTarget);
+    const details = {
+      name: String(data.get('name') || '').trim(),
+      sku: String(data.get('sku') || '').trim(),
+      description: String(data.get('description') || '').trim(),
+      purchaseCost: asNumber(data.get('purchaseCost')),
+      laborCost: asNumber(data.get('laborCost')),
+      packagingCost: asNumber(data.get('packagingCost')),
+      otherCost: asNumber(data.get('otherCost')),
+      monthlyVolume: Math.max(1, asNumber(data.get('monthlyVolume'))),
+      rateioEnabled: data.get('rateioEnabled') === 'on',
+      margin: Math.max(0, asNumber(data.get('margin'))),
+    };
+    await onRun(async () => {
+      await updateDoc(doc(db, 'products', stockProductDetail.id), details);
+      setStockProductDetail(null);
+    }, undefined, {
+      action: 'update',
+      entity: 'product',
+      entityId: stockProductDetail.id,
+      sourceScreen: 'estoque',
+      summary: `Atualizou o produto "${details.name}".`,
+    });
+  }
+  async function saveStockReportProduct(event) {
+    event.preventDefault();
+    if (!stockReportProductDetail) return;
+    const data = new FormData(event.currentTarget);
+    const optionalNumber = (name) => {
+      const value = String(data.get(name) || '').trim();
+      return value === '' ? null : asNumber(value);
+    };
+    const details = {
+      description: String(data.get('description') || '').trim(),
+      initialBalance: asNumber(data.get('initialBalance')),
+      finalBalance: asNumber(data.get('finalBalance')),
+      lastInvoice: String(data.get('lastInvoice') || '').trim(),
+      lastEntryDate: String(data.get('lastEntryDate') || ''),
+      lastUnitCost: optionalNumber('lastUnitCost'),
+      totalEntryQuantity: asNumber(data.get('totalEntryQuantity')),
+      totalEntryValue: asNumber(data.get('totalEntryValue')),
+      totalExitQuantity: asNumber(data.get('totalExitQuantity')),
+      totalExitValue: asNumber(data.get('totalExitValue')),
+    };
+    await onRun(async () => {
+      await updateDoc(doc(db, 'stockReportProducts', stockReportProductDetail.id), details);
+      setStockReportProductDetail(null);
+    }, undefined, {
+      action: 'update',
+      entity: 'stock_report_product',
+      entityId: stockReportProductDetail.id,
+      sourceScreen: 'estoque',
+      summary: `Atualizou o produto importado "${details.description || stockReportProductDetail.code}".`,
+    });
+  }
+  async function removeStockReportProductRecord(product) {
+    await onRun(async () => {
+      await deleteStockReportProduct(product.code);
+      setDeleteProductCandidate(null);
+      setStockReportProductDetail(null);
+    }, undefined, {
+      action: 'delete',
+      entity: 'stock_report_product',
+      entityId: product.id,
+      sourceScreen: 'estoque',
+      summary: `Excluiu o produto importado "${product.description || product.code}".`,
+    });
+  }
+  async function createManualProduct(event) {
+    event.preventDefault();
+    const data = new FormData(event.currentTarget);
+    const initialStock = Math.max(0, asNumber(data.get('stock')));
+    const details = {
+      name: String(data.get('name') || '').trim(),
+      sku: String(data.get('sku') || '').trim(),
+      description: String(data.get('description') || '').trim(),
+      purchaseCost: asNumber(data.get('purchaseCost')),
+      laborCost: asNumber(data.get('laborCost')),
+      packagingCost: asNumber(data.get('packagingCost')),
+      otherCost: asNumber(data.get('otherCost')),
+      monthlyVolume: Math.max(1, asNumber(data.get('monthlyVolume'))),
+      rateioEnabled: data.get('rateioEnabled') === 'on',
+      margin: Math.max(0, asNumber(data.get('margin'))),
+      stock: initialStock,
+      createdAt: serverTimestamp(),
+    };
+    const productRef = doc(collection(db, 'products'));
+    const batch = writeBatch(db);
+    batch.set(productRef, details);
+    if (initialStock > 0) {
+      batch.set(doc(collection(db, 'stockMovements')), {
+        productId: productRef.id,
+        productName: details.name,
+        type: 'in',
+        quantity: initialStock,
+        reason: 'Estoque inicial',
+        createdAt: serverTimestamp(),
+        createdBy: user.uid,
+      });
+    }
+    const saved = await onRun(() => batch.commit(), undefined, {
+      action: 'create',
+      entity: 'product',
+      entityId: productRef.id,
+      sourceScreen: 'estoque',
+      summary: `Cadastrou o produto "${details.name}" manualmente.`,
+    });
+    if (saved) setManualProductModal(false);
+  }
+  async function removeStockProductRecord(product) {
+    if (Number(product.stock) > 0) {
+      setDeleteProductCandidate(null);
+      await onRun(async () => { throw new Error('Zere o estoque antes de excluir este produto.'); });
+      return;
+    }
+    await onRun(async () => {
+      await deleteDoc(doc(db, 'products', product.id));
+      setDeleteProductCandidate(null);
+      setStockProductDetail(null);
+    }, undefined, {
+      action: 'delete',
+      entity: 'product',
+      entityId: product.id,
+      sourceScreen: 'estoque',
+      summary: `Excluiu o produto "${product.name}".`,
+    });
+  }
+  async function removeStockProduct(product) {
+    if (!window.confirm(`Excluir ${product.name}? Produtos com saldo positivo precisam ser zerados antes da exclusão.`)) return;
+    await removeStockProductRecord(product);
+  }
+  async function confirmStockProductRemoval() {
+    if (!deleteProductCandidate) return;
+    if (deleteProductCandidate.type === 'report') {
+      await removeStockReportProductRecord(deleteProductCandidate.product);
+      return;
+    }
+    await removeStockProductRecord(deleteProductCandidate.product);
+  }
   async function adjustStock(event) {
     event.preventDefault(); const data = new FormData(event.currentTarget);
-    const product = products.find((item) => item.id === data.get('productId'));
+    const product = eligibleProducts.find((item) => item.id === data.get('productId'));
     const quantity = asNumber(data.get('quantity')); const type = String(data.get('type'));
     const delta = type === 'in' ? quantity : -quantity;
     if (!product || !quantity) return;
@@ -945,6 +1511,87 @@ function StockPage({ products, expenses, movements, onRun, user, profile, active
     } finally {
       setImportBusy(false);
       setImportProgress('');
+    }
+  }
+  async function selectStockReport(event) {
+    const input = event.currentTarget;
+    const file = input.files?.[0];
+    input.value = '';
+    if (!file) return;
+    setReportFile(file);
+    setReportData(null);
+    setReportProductCounts({ new: 0, updated: 0 });
+    setReportMaterialCounts({ new: 0, updated: 0 });
+    setReportError('');
+    setReportStatus('');
+    setReportProgress('Lendo relatório…');
+    setReportModal(true);
+    setReportBusy(true);
+    try {
+      const parsed = await parseStockMovementReport(file);
+      const existingProducts = await listStockReportProducts();
+      const existingCodes = new Set(existingProducts.map((item) => item.code));
+      const updated = parsed.products.filter((item) => existingCodes.has(item.code)).length;
+      setReportProductCounts({ new: parsed.products.length - updated, updated });
+      const existingMaterialCodes = new Set(materials.map((item) => String(item.sku || '').trim()));
+      const updatedMaterials = parsed.products.filter((item) => existingMaterialCodes.has(item.code)).length;
+      setReportMaterialCounts({ new: parsed.products.length - updatedMaterials, updated: updatedMaterials });
+      setReportData(parsed);
+    } catch (issue) {
+      setReportError(issue.message || 'Não foi possível ler o relatório selecionado.');
+    } finally {
+      setReportBusy(false);
+      setReportProgress('');
+    }
+  }
+  function closeStockReportModal() {
+    if (reportBusy) return;
+    setReportModal(false);
+    setReportFile(null);
+    setReportData(null);
+    setReportProductCounts({ new: 0, updated: 0 });
+    setReportMaterialCounts({ new: 0, updated: 0 });
+    setReportError('');
+    setReportStatus('');
+    setReportProgress('');
+  }
+  async function importStockReport() {
+    if (!reportData || reportBusy) return;
+    setReportBusy(true);
+    setReportError('');
+    setReportStatus('');
+    const productBatches = [];
+    const movementBatches = [];
+    for (let offset = 0; offset < reportData.products.length; offset += STOCK_REPORT_PRODUCT_CHUNK_SIZE) {
+      productBatches.push(reportData.products.slice(offset, offset + STOCK_REPORT_PRODUCT_CHUNK_SIZE));
+    }
+    for (let offset = 0; offset < reportData.movements.length; offset += STOCK_REPORT_MOVEMENT_CHUNK_SIZE) {
+      movementBatches.push(reportData.movements.slice(offset, offset + STOCK_REPORT_MOVEMENT_CHUNK_SIZE));
+    }
+    const batchCount = Math.max(productBatches.length, movementBatches.length);
+    let completedBatches = 0;
+    try {
+      for (let index = 0; index < batchCount; index += 1) {
+        const productsBatch = productBatches[index] || [];
+        const movementsBatch = movementBatches[index] || [];
+        setReportProgress(`Gravando lote ${index + 1} de ${batchCount} (${productsBatch.length} produtos, ${movementsBatch.length} movimentações)…`);
+        let batchError = '';
+        const succeeded = await onRun(
+          () => importStockReportBatch(productsBatch, movementsBatch, user.uid, profile?.name || user.email),
+          (message) => { batchError = message; },
+        );
+        if (!succeeded) {
+          setReportError(`Falha no lote ${index + 1}. ${completedBatches} de ${batchCount} lotes foram concluídos. Reimporte o mesmo relatório para retomar com segurança: os dados são atualizados por código e as movimentações são deduplicadas. ${batchError}`);
+          return;
+        }
+        completedBatches += 1;
+      }
+      const productLabel = reportData.products.length === 1 ? 'produto' : 'produtos';
+      const movementLabel = reportData.movements.length === 1 ? 'movimentação única' : 'movimentações únicas';
+      setReportStatus(`Importação concluída: ${reportData.products.length} ${productLabel} (${reportProductCounts.new} novos, ${reportProductCounts.updated} atualizados); catálogo de materiais (novos: ${reportMaterialCounts.new}, atualizados: ${reportMaterialCounts.updated}); ${reportData.movements.length} ${movementLabel}.`);
+    } finally {
+      setReportProgress('');
+      setReportBusy(false);
     }
   }
   function downloadImportTemplate() {
@@ -998,9 +1645,72 @@ function StockPage({ products, expenses, movements, onRun, user, profile, active
     setImportBusy(false);
     if (allSaved) closeImportModal(true);
   }
-  return <><div className="action-row"><div><h2>Posição do estoque</h2><p className="muted">Saldos atualizados a cada entrada, saída ou venda.</p></div><div className="button-group stock-action-buttons"><button className="secondary-button" onClick={downloadImportTemplate}><Download size={16} /> Baixar modelo CSV</button><button className="secondary-button" onClick={() => fileInput.current?.click()}><Upload size={16} /> Importar arquivo</button><button className="secondary-button" onClick={() => erpFileInput.current?.click()}><Upload size={16} /> Importar relatório do ERP</button><button className="primary-button" onClick={() => setModal(true)}><Plus size={17} /> Ajustar estoque</button></div><input ref={fileInput} type="file" accept=".xls,.xlsx,.csv,.txt,.xml" hidden onChange={(event) => selectImportFile(event, 'file')} /><input ref={erpFileInput} type="file" accept=".xls,.xlsx" hidden onChange={(event) => selectImportFile(event, 'erp')} /></div>
-    <div className="stock-cards">{products.map((product) => <article className="stock-card" key={product.id}><div className="stock-card-top"><div className="metric-icon blue"><Package size={18} /></div><span className={Number(product.stock) > 0 ? 'stock-status' : 'stock-status zero'}>{Number(product.stock) > 0 ? 'Disponível' : 'Sem saldo'}</span></div><h3>{product.name}</h3><div className="stock-quantity"><strong>{product.stock || 0}</strong><span>unidades</span></div><div className="stock-foot"><span>Custo em estoque</span><strong>{money(Number(product.stock || 0) * productCost(product, products, expenses, activeDreReport))}</strong></div></article>)}</div>
-    <section className="panel table-panel"><div className="panel-heading"><div><h2>Movimentações recentes</h2><p className="muted">Histórico de entradas e saídas manuais e de vendas.</p></div></div><div className="table-wrap"><table><thead><tr><th>Movimento</th><th>Produto</th><th>Quantidade</th><th>Motivo</th><th>Data</th></tr></thead><tbody>{movements.slice().sort((a, b) => timeValue(b.createdAt) - timeValue(a.createdAt)).slice(0, 30).map((item) => <tr key={item.id}><td><span className={`movement-type ${item.type === 'in' ? 'positive' : 'negative'}`}>{item.type === 'in' ? <ArrowDownToLine size={14} /> : <ArrowUpFromLine size={14} />}{item.type === 'in' ? 'Entrada' : 'Saída'}</span></td><td><strong>{item.productName}</strong></td><td>{item.quantity} un.</td><td>{item.reason || (item.type === 'sale' ? 'Venda realizada' : '—')}</td><td>{dateLabel(item.createdAt)}</td></tr>)}</tbody></table>{!movements.length && <div className="empty-state"><Boxes size={25} /><p>As movimentações aparecerão aqui.</p></div>}</div></section>
+  const renderMovementHistory = ({ onExportMaterials, onCreateMaterial }) => <section className="catalog-movement-history">
+    <div className="panel-heading catalog-movement-heading">
+      <div><h2>Histórico de movimentações</h2><p className="muted">{filteredMovements.length} de {allMovements.length} movimentações · Registros manuais não possuem valor financeiro salvo.</p></div>
+      <div className="catalog-movement-actions">
+        <button className="secondary-button" onClick={downloadImportTemplate}><Download size={15} /> Baixar modelo CSV</button>
+        <button className="secondary-button" onClick={() => reportFileInput.current?.click()}><Upload size={15} /> Importar movimentação Êxitho (XLS)</button>
+        <button className="secondary-button" onClick={onExportMaterials}><Download size={15} /> Exportar estoque</button>
+        <button className="primary-button" onClick={onCreateMaterial}><Plus size={16} /> Novo material</button>
+        {hasReportFilters && <button className="secondary-button" onClick={() => { setReportMovementFilter(''); setMovementTypeFilter(''); setReportCodeFilter(''); setReportOriginFilter(''); setReportProductFilter(''); setReportDateFrom(''); setReportDateTo(''); setMovementValueFrom(''); setMovementValueTo(''); }}>Limpar filtros</button>}
+      </div>
+    </div>
+    <div className="stock-report-filter-panel">
+      <div className="stock-report-filters">
+        <Field label="Tipo"><select value={movementTypeFilter} onChange={(event) => setMovementTypeFilter(event.currentTarget.value)}><option value="">Todos</option><option value="Manual">Manual</option><option value="Material">Material</option><option value="Cadastro">Cadastro</option><option value="Importação">Importação</option></select></Field>
+        <Field label="Movimento"><select value={reportMovementFilter} onChange={(event) => setReportMovementFilter(event.currentTarget.value)}><option value="">Todos</option><option value="in">Entrada</option><option value="out">Saída</option><option value="create">Cadastro</option><option value="import">Saldo importado</option></select></Field>
+        <Field label="Código"><input value={reportCodeFilter} onChange={(event) => setReportCodeFilter(event.currentTarget.value)} placeholder="Buscar código" /></Field>
+        <Field label="Origem / finalidade"><input value={reportOriginFilter} onChange={(event) => setReportOriginFilter(event.currentTarget.value)} placeholder="Buscar origem ou finalidade" /></Field>
+        <Field label="Produto"><input value={reportProductFilter} onChange={(event) => setReportProductFilter(event.currentTarget.value)} placeholder="Buscar descrição" /></Field>
+        <Field label="Data de"><input type="date" value={reportDateFrom} max={reportDateTo || undefined} onChange={(event) => setReportDateFrom(event.currentTarget.value)} /></Field>
+        <Field label="Data até"><input type="date" value={reportDateTo} min={reportDateFrom || undefined} onChange={(event) => setReportDateTo(event.currentTarget.value)} /></Field>
+        <Field label="Valor de (R$)"><input type="number" min="0" max={movementValueTo || undefined} step="0.01" value={movementValueFrom} onChange={(event) => setMovementValueFrom(event.currentTarget.value)} /></Field>
+        <Field label="Valor até (R$)"><input type="number" min={movementValueFrom || 0} step="0.01" value={movementValueTo} onChange={(event) => setMovementValueTo(event.currentTarget.value)} /></Field>
+      </div>
+    </div>
+    <div className="table-wrap stock-movements-wrap"><table className="stock-movement-table"><thead><tr><th>Tipo</th><th>Movimento</th><th>Data</th><th>Código</th><th>Produto</th><th>Origem / finalidade</th><th>Entrada · qtde / R$</th><th>Saída · qtde / R$</th><th>Saldo</th><th>Ações</th></tr></thead><tbody>
+      {orderedMovements.map((item) => {
+        const hasEntry = Number(item.entryQuantity) > 0;
+        const hasExit = Number(item.exitQuantity) > 0;
+        return <tr key={item.id}>
+          <td data-label="Tipo">{item.sourceType}</td>
+          <td data-label="Movimento"><div className="stock-report-movement-types">{hasEntry && <span className="movement-type positive"><ArrowDownToLine size={14} /> Entrada</span>}{hasExit && <span className="movement-type negative"><ArrowUpFromLine size={14} /> Saída</span>}{item.movementType === 'create' && 'Cadastro'}{item.movementType === 'import' && 'Saldo importado'}{!hasEntry && !hasExit && !['create', 'import'].includes(item.movementType) && '—'}</div></td>
+          <td data-label="Data">{item.date ? dateOnlyLabel(item.date) : '—'}</td>
+          <td data-label="Código">{item.code || '—'}</td>
+          <td data-label="Produto"><strong>{item.productName || '—'}</strong></td>
+          <td data-label="Origem / finalidade">{item.origin || '—'}{item.purpose ? <small className="table-sub">{item.purpose}</small> : null}{item.document ? <small className="table-sub">Doc. {item.document}</small> : null}</td>
+          <td data-label="Entrada">{hasEntry ? <><span>{stockQuantityLabel(item.entryQuantity)} {item.quantityUnit || 'un.'}</span><small className="table-sub">{item.entryValue == null ? 'Valor não informado' : money(item.entryValue)}</small></> : '—'}</td>
+          <td data-label="Saída">{hasExit ? <><span>{stockQuantityLabel(item.exitQuantity)} {item.quantityUnit || 'un.'}</span><small className="table-sub">{item.exitValue == null ? 'Valor não informado' : money(item.exitValue)}</small></> : '—'}</td>
+          <td data-label="Saldo">{item.balanceQuantity == null ? '—' : `${stockQuantityLabel(item.balanceQuantity)} ${item.quantityUnit || 'un.'}`}</td>
+          <td data-label="Ações" className="stock-movement-action-cell">{item.materialMovement ? '—' : <button type="button" className="icon-button" title="Editar produto" aria-label={`Editar produto da movimentação ${item.productName || ''}`} onClick={() => openMovementProductEditor(item)}><Pencil size={14} /></button>}</td>
+        </tr>;
+      })}
+    </tbody></table>{!filteredMovements.length && <div className="empty-state"><Boxes size={25} /><p>{allMovements.length ? 'Nenhuma movimentação corresponde aos filtros.' : 'As movimentações aparecerão aqui.'}</p></div>}</div>
+  </section>;
+  return <><input ref={reportFileInput} type="file" accept=".xls,.xlsx" hidden onChange={selectStockReport} />
+    <section className="panel stock-summary-panel">
+      <div className="stock-summary-heading"><div><h2>Resumo do estoque</h2><p className="muted">Indicadores do estoque de produtos acabados. Movimentações de materiais aparecem no histórico abaixo; valores financeiros manuais não são registrados.</p></div>
+        <Field label="Período dos indicadores" className="stock-period-field"><select value={summaryPeriod} onChange={(event) => setSummaryPeriod(event.currentTarget.value)}><option value="today">Hoje</option><option value="7days">Últimos 7 dias</option><option value="month">Este mês</option><option value="year">Este ano</option><option value="all">Todo o período</option><option value="custom">Período específico</option></select></Field>
+      </div>
+      {summaryPeriod === 'custom' && <div className="stock-custom-period"><Field label="De"><input type="date" value={customPeriodStart} max={customPeriodEnd || undefined} onChange={(event) => setCustomPeriodStart(event.currentTarget.value)} /></Field><Field label="Até"><input type="date" value={customPeriodEnd} min={customPeriodStart || undefined} onChange={(event) => setCustomPeriodEnd(event.currentTarget.value)} /></Field></div>}
+      <div className="metric-grid stock-summary-grid">
+        <article className="metric-card"><div className="metric-icon green"><ArrowDownToLine size={19} /></div><p>Total de entradas</p><strong>{money(entryValueTotal)}</strong><small>{stockQuantityLabel(entryQuantityTotal)} un. · {stockSummaryMovements.filter((item) => Number(item.entryQuantity) > 0).length} movimentos</small></article>
+        <article className="metric-card"><div className="metric-icon red"><ArrowUpFromLine size={19} /></div><p>Total de saídas</p><strong>{money(exitValueTotal)}</strong><small>{stockQuantityLabel(exitQuantityTotal)} un. · {stockSummaryMovements.filter((item) => Number(item.exitQuantity) > 0).length} movimentos</small></article>
+        <article className="metric-card"><div className="metric-icon blue"><Boxes size={19} /></div><p>Quantidade em estoque</p><strong>{stockQuantityLabel(currentStockQuantity)}</strong><small>Saldo operacional atual</small></article>
+        <article className="metric-card"><div className="metric-icon violet"><CircleDollarSign size={19} /></div><p>Valor total em estoque</p><strong>{money(currentStockValue)}</strong><small>Calculado pelo custo dos produtos</small></article>
+      </div>
+    </section>
+    <MaterialsCatalog
+      materials={materials}
+      materialMovements={materialMovements}
+      products={products}
+      onRun={onRun}
+      user={user}
+      profile={profile}
+      renderMovementHistory={renderMovementHistory}
+    />
+    <div className="stock-cards">{visibleStockProducts.map((product) => <article className="stock-card" key={product.id}><div className="stock-card-top"><div className="metric-icon blue"><Package size={18} /></div><div className="stock-card-actions"><span className={Number(product.stock) > 0 ? 'stock-status' : 'stock-status zero'}>{Number(product.stock) > 0 ? 'Disponível' : 'Sem saldo'}</span><button type="button" className="icon-button" title="Editar produto" aria-label={`Editar ${product.name}`} onClick={() => setStockProductDetail(product)}><Pencil size={15} /></button><button type="button" className="icon-button danger-text" title={Number(product.stock) > 0 ? 'Zere o estoque antes de excluir' : 'Excluir produto'} aria-label={`Excluir ${product.name}`} onClick={() => removeStockProduct(product)}><Trash2 size={15} /></button></div></div><h3>{product.name}</h3><div className="stock-quantity"><strong>{product.stock || 0}</strong><span>unidades</span></div><div className="stock-foot"><span>Custo em estoque</span><strong>{money(Number(product.stock || 0) * productCost(product, products, expenses, activeDreReport, materials))}</strong></div></article>)}</div>
     {importModal && <Modal title={importSource === 'erp' ? 'Importar relatório do ERP' : 'Importar arquivo para o estoque'} onClose={closeImportModal} closeDisabled={importBusy} className="stock-import-modal"><div className="modal-form">
       {importFile && <p className="muted">Arquivo: <strong>{importFile.name}</strong></p>}
       <div className="quote-info"><Upload size={17} /><span>{importSource === 'erp' ? 'Relatório ERP: o código vem da coluna A, o produto da B e a quantidade da coluna Quant. Est. (U:W). O total das colunas X:Z é somado; linhas com total menor ou igual a zero são ignoradas.' : 'As quantidades serão somadas ao saldo atual. Os produtos precisam estar cadastrados e serão localizados pelo SKU ou, sem SKU, pelo nome exato. Planilhas usam a primeira aba; arquivos limitados a 10 MB e processados em lotes.'}</span></div>
@@ -1018,17 +1728,128 @@ function StockPage({ products, expenses, movements, onRun, user, profile, active
       </>}
       <div className="modal-actions"><button type="button" className="secondary-button" disabled={importBusy} onClick={closeImportModal}>Cancelar</button><button className="primary-button" disabled={importBusy || !!importError || !importRows.length || importPlan.errors.length > 0 || !remainingGroups.length} onClick={importStock}><Upload size={16} /> {completedLineCount ? 'Retomar' : 'Importar'} {remainingGroups.length} {remainingGroups.length === 1 ? 'produto' : 'produtos'} {completedLineCount ? 'pendentes' : ''}</button></div>
     </div></Modal>}
-    {modal && <Modal title="Movimentar estoque" onClose={() => setModal(false)}><form className="modal-form" onSubmit={adjustStock}><Field label="Produto"><select name="productId" required defaultValue=""><option value="" disabled>Selecione um produto</option>{products.map((item) => <option value={item.id} key={item.id}>{item.name} · saldo {item.stock}</option>)}</select></Field><div className="field-grid"><Field label="Tipo de movimento"><select name="type"><option value="in">Entrada</option><option value="out">Saída</option></select></Field><Field label="Quantidade"><input name="quantity" type="number" min="1" step="1" required /></Field></div><Field label="Motivo"><input name="reason" placeholder="Ex.: compra, ajuste, perda" required /></Field><div className="modal-actions"><button type="button" className="secondary-button" onClick={() => setModal(false)}>Cancelar</button><button className="primary-button">Registrar movimento</button></div></form></Modal>}
+    {reportModal && <Modal title="Importar movimentação Êxitho (XLS)" onClose={closeStockReportModal} closeDisabled={reportBusy} className="stock-import-modal"><div className="modal-form">
+      {reportFile && <p className="muted">Arquivo: <strong>{reportFile.name}</strong></p>}
+      <div className="quote-info"><Upload size={17} /><span>O relatório será salvo no histórico e criará/atualizará materiais pelo código do ERP, usando o saldo final e o último custo unitário disponível. Novos materiais usam categoria Matéria-prima e unidade un; materiais já cadastrados mantêm categoria, unidade, estoque mínimo e fornecedor. O estoque dos produtos acabados não será alterado.</span></div>
+      {reportProgress && <p className="muted" role="status">{reportProgress}</p>}
+      {reportError && <div className="stock-import-errors" role="alert"><strong>Não foi possível concluir a importação.</strong><p>{reportError}</p></div>}
+      {reportStatus && <p className="success-text" role="status">{reportStatus}</p>}
+      {reportData && <>
+        <p className="muted">Produtos identificados: {reportData.products.length} (novos: {reportProductCounts.new}; atualizações: {reportProductCounts.updated}) · Materiais: criar {reportMaterialCounts.new}, atualizar {reportMaterialCounts.updated} · Movimentações lidas: {reportData.movementRowsRead} ({reportData.movements.length} únicas){reportData.duplicateMovementCount ? ` · ${reportData.duplicateMovementCount} duplicadas no arquivo` : ''}</p>
+        <div className="table-wrap stock-import-preview"><table><thead><tr><th>Código</th><th>Descrição</th><th>Saldo final</th><th>Última entrada</th><th>Último custo unitário</th></tr></thead><tbody>
+          {reportData.products.slice(0, 10).map((product) => <tr key={product.code}><td>{product.code}</td><td><strong>{product.description || '—'}</strong></td><td>{new Intl.NumberFormat('pt-BR', { maximumFractionDigits: 4 }).format(product.finalBalance)}</td><td>{dateOnlyLabel(product.lastEntryDate)}</td><td>{product.lastUnitCost == null ? '—' : money(product.lastUnitCost)}</td></tr>)}
+          {reportData.products.length > 10 && <tr><td colSpan="5">Mais {reportData.products.length - 10} produtos identificados; todos serão importados.</td></tr>}
+        </tbody></table></div>
+        {reportData.warnings.length > 0 && <div className="stock-import-errors" role="status"><strong>{reportData.warnings.length} aviso(s) de leitura:</strong><ul>{reportData.warnings.slice(0, 8).map((warning, index) => <li key={`${warning.rowNumber}-${index}`}>Linha {warning.rowNumber}: {warning.message}</li>)}{reportData.warnings.length > 8 && <li>e mais {reportData.warnings.length - 8} aviso(s).</li>}</ul></div>}
+      </>}
+      <div className="modal-actions"><button type="button" className="secondary-button" disabled={reportBusy} onClick={closeStockReportModal}>Fechar</button><button className="primary-button" disabled={reportBusy || !reportData || !!reportError || !!reportStatus} onClick={importStockReport}><Upload size={16} /> {reportBusy ? 'Importando…' : reportStatus ? 'Importação concluída' : 'Importar relatório'}</button></div>
+    </div></Modal>}
+    {stockProductPickerOpen && <Modal title="Selecionar produto para edição" onClose={() => setStockProductPickerOpen(false)} className="stock-product-picker-modal">
+      <div className="modal-form">
+        <p className="muted">{stockProductPickerType === 'report' ? 'Selecione o produto importado do relatório que deseja alterar.' : 'Esta linha não está vinculada diretamente a um cadastro. Selecione o produto cadastrado que deseja alterar.'}</p>
+        <Field label="Produto"><select value={stockProductPickerId} onChange={(event) => setStockProductPickerId(event.currentTarget.value)}><option value="">Selecione um produto</option>{(stockProductPickerType === 'report' ? stockReportProducts : stockAdjustmentProducts).map((item) => <option value={item.id} key={item.id}>{stockProductPickerType === 'report' ? `${item.code} · ${item.description}` : `${item.name}${item.sku ? ` · ${item.sku}` : ''}`}</option>)}</select></Field>
+        <div className="modal-actions"><button type="button" className="secondary-button" onClick={() => setStockProductPickerOpen(false)}>Cancelar</button><button type="button" className="primary-button" disabled={!stockProductPickerId} onClick={openSelectedStockProduct}>Abrir detalhamento</button></div>
+      </div>
+    </Modal>}
+    {stockProductDetail && <Modal title={`Detalhamento do produto: ${stockProductDetail.name}`} onClose={() => setStockProductDetail(null)} className="stock-detail-modal">
+      <form className="modal-form stock-detail-form" onSubmit={saveStockProduct}>
+        <Field label="Nome do produto"><input name="name" required defaultValue={stockProductDetail.name || ''} /></Field>
+        <div className="field-grid"><Field label="Código / SKU"><input name="sku" defaultValue={stockProductDetail.sku || ''} /></Field><Field label="Descrição"><input name="description" defaultValue={stockProductDetail.description || ''} /></Field></div>
+        <div className="form-section-label">Composição do custo unitário</div>
+        <div className="field-grid two">
+          <Field label="Matéria-prima / compra (R$)"><input name="purchaseCost" type="number" min="0" step="0.01" defaultValue={stockProductDetail.purchaseCost ?? 0} /></Field>
+          <Field label="Mão de obra (R$)"><input name="laborCost" type="number" min="0" step="0.01" defaultValue={stockProductDetail.laborCost ?? 0} /></Field>
+          <Field label="Embalagem (R$)"><input name="packagingCost" type="number" min="0" step="0.01" defaultValue={stockProductDetail.packagingCost ?? 0} /></Field>
+          <Field label="Outros custos diretos (R$)"><input name="otherCost" type="number" min="0" step="0.01" defaultValue={stockProductDetail.otherCost ?? 0} /></Field>
+        </div>
+        <div className="field-grid"><Field label="Volume mensal estimado (un.)"><input name="monthlyVolume" type="number" min="1" step="1" required defaultValue={stockProductDetail.monthlyVolume ?? 100} /></Field><Field label="Margem desejada (%)"><input name="margin" type="number" min="0" step="0.1" defaultValue={stockProductDetail.margin ?? 30} /></Field></div>
+        <label className="check-label"><input name="rateioEnabled" type="checkbox" defaultChecked={Boolean(stockProductDetail.rateioEnabled)} /> Incluir despesas rateadas no custo</label>
+        <div className="field-grid stock-product-readonly">
+          <Field label="Estoque atual (un.)"><input value={stockQuantityLabel(stockProductDetail.stock)} readOnly /></Field>
+          <Field label="Custo unitário atual"><input value={money(productCost(stockProductDetail, products, expenses, activeDreReport, materials))} readOnly /></Field>
+          <Field label="Preço sugerido atual"><input value={money(productCost(stockProductDetail, products, expenses, activeDreReport, materials) * (1 + Number(stockProductDetail.margin || 0) / 100))} readOnly /></Field>
+          <Field label="Cadastrado em"><input value={dateOnlyLabel(dateFilterValue(stockProductDetail.createdAt))} readOnly /></Field>
+        </div>
+        <p className="muted stock-detail-note">O saldo é atualizado por movimentações de estoque; altere-o pelo botão Movimentar estoque.</p>
+        <div className="modal-actions stock-detail-actions">
+          <button type="button" className="secondary-button stock-delete-button" onClick={() => setDeleteProductCandidate({ type: 'catalog', product: stockProductDetail })}><Trash2 size={15} /> Remover cadastro</button>
+          <button type="button" className="secondary-button" onClick={() => setStockProductDetail(null)}>Cancelar</button>
+          <button type="submit" className="primary-button">Salvar alterações</button>
+        </div>
+      </form>
+    </Modal>}
+    {stockReportProductDetail && <Modal title={`Detalhamento do produto: ${stockReportProductDetail.description || stockReportProductDetail.code}`} onClose={() => setStockReportProductDetail(null)} className="stock-detail-modal">
+      <form className="modal-form stock-detail-form" onSubmit={saveStockReportProduct}>
+        <div className="field-grid"><Field label="Código do produto"><input value={stockReportProductDetail.code || ''} readOnly /></Field><Field label="Descrição"><input name="description" required defaultValue={stockReportProductDetail.description || ''} /></Field></div>
+        <div className="form-section-label">Informações do relatório importado</div>
+        <div className="field-grid two">
+          <Field label="Saldo inicial (un.)"><input name="initialBalance" type="number" min="0" step="0.0001" defaultValue={stockReportProductDetail.initialBalance ?? 0} /></Field>
+          <Field label="Saldo final (un.)"><input name="finalBalance" type="number" min="0" step="0.0001" defaultValue={stockReportProductDetail.finalBalance ?? 0} /></Field>
+          <Field label="Número da última NF"><input name="lastInvoice" defaultValue={stockReportProductDetail.lastInvoice || ''} /></Field>
+          <Field label="Data da última entrada"><input name="lastEntryDate" type="date" defaultValue={stockReportProductDetail.lastEntryDate || ''} /></Field>
+          <Field label="Último custo unitário (R$)"><input name="lastUnitCost" type="number" min="0" step="0.0001" defaultValue={stockReportProductDetail.lastUnitCost ?? ''} /></Field>
+        </div>
+        <div className="form-section-label">Totais de movimentação</div>
+        <div className="field-grid two">
+          <Field label="Quantidade total de entrada"><input name="totalEntryQuantity" type="number" min="0" step="0.0001" defaultValue={stockReportProductDetail.totalEntryQuantity ?? 0} /></Field>
+          <Field label="Valor total de entrada (R$)"><input name="totalEntryValue" type="number" min="0" step="0.01" defaultValue={stockReportProductDetail.totalEntryValue ?? 0} /></Field>
+          <Field label="Quantidade total de saída"><input name="totalExitQuantity" type="number" min="0" step="0.0001" defaultValue={stockReportProductDetail.totalExitQuantity ?? 0} /></Field>
+          <Field label="Valor total de saída (R$)"><input name="totalExitValue" type="number" min="0" step="0.01" defaultValue={stockReportProductDetail.totalExitValue ?? 0} /></Field>
+          <Field label="Movimentações importadas"><input value={stockReportProductDetail.movementCount ?? 0} readOnly /></Field>
+        </div>
+        <p className="muted stock-detail-note">O código é mantido para preservar a identificação e a deduplicação nas próximas importações.</p>
+        <div className="modal-actions stock-detail-actions">
+          <button type="button" className="secondary-button stock-delete-button" onClick={() => setDeleteProductCandidate({ type: 'report', product: stockReportProductDetail })}><Trash2 size={15} /> Remover cadastro</button>
+          <button type="button" className="secondary-button" onClick={() => setStockReportProductDetail(null)}>Cancelar</button>
+          <button type="submit" className="primary-button">Salvar alterações</button>
+        </div>
+      </form>
+    </Modal>}
+    {deleteProductCandidate && <Modal title="Confirmar remoção" onClose={() => setDeleteProductCandidate(null)} className="stock-delete-confirm-modal">
+      <p className="stock-delete-confirm-text">Remover o cadastro produto ({deleteProductCandidate.product.description || deleteProductCandidate.product.name || deleteProductCandidate.product.code})</p>
+      <div className="modal-actions"><button type="button" className="secondary-button" onClick={() => setDeleteProductCandidate(null)}>Não</button><button type="button" className="primary-button stock-confirm-delete" onClick={confirmStockProductRemoval}>Sim</button></div>
+    </Modal>}
+    {manualProductModal && <Modal title="Adicionar produto manualmente" onClose={() => setManualProductModal(false)} className="stock-detail-modal">
+      <form className="modal-form stock-detail-form" onSubmit={createManualProduct}>
+        <Field label="Nome do produto"><input name="name" required autoFocus /></Field>
+        <div className="field-grid"><Field label="Código / SKU"><input name="sku" /></Field><Field label="Descrição"><input name="description" /></Field></div>
+        <div className="form-section-label">Estoque e composição do custo</div>
+        <div className="field-grid two">
+          <Field label="Saldo inicial (un.)"><input name="stock" type="number" min="0" step="1" defaultValue="0" /></Field>
+          <Field label="Matéria-prima / compra (R$)"><input name="purchaseCost" type="number" min="0" step="0.01" defaultValue="0" /></Field>
+          <Field label="Mão de obra (R$)"><input name="laborCost" type="number" min="0" step="0.01" defaultValue="0" /></Field>
+          <Field label="Embalagem (R$)"><input name="packagingCost" type="number" min="0" step="0.01" defaultValue="0" /></Field>
+          <Field label="Outros custos diretos (R$)"><input name="otherCost" type="number" min="0" step="0.01" defaultValue="0" /></Field>
+          <Field label="Volume mensal estimado (un.)"><input name="monthlyVolume" type="number" min="1" step="1" defaultValue="100" required /></Field>
+          <Field label="Margem desejada (%)"><input name="margin" type="number" min="0" step="0.1" defaultValue="30" /></Field>
+        </div>
+        <label className="check-label"><input name="rateioEnabled" type="checkbox" defaultChecked /> Incluir despesas rateadas no custo</label>
+        <div className="modal-actions"><button type="button" className="secondary-button" onClick={() => setManualProductModal(false)}>Cancelar</button><button type="submit" className="primary-button">Salvar produto</button></div>
+      </form>
+    </Modal>}
+    {modal && <Modal title="Movimentar estoque" onClose={() => setModal(false)}><form className="modal-form" onSubmit={adjustStock}><Field label="Produto"><select name="productId" required defaultValue=""><option value="" disabled>Selecione um produto</option>{stockAdjustmentProducts.map((item) => <option value={item.id} key={item.id}>{item.name}{item.sku ? ` · ${item.sku}` : ''} · saldo ${item.stock}</option>)}</select></Field><div className="field-grid"><Field label="Tipo de movimento"><select name="type"><option value="in">Entrada</option><option value="out">Saída</option></select></Field><Field label="Quantidade"><input name="quantity" type="number" min="1" step="1" required /></Field></div><Field label="Motivo"><input name="reason" placeholder="Ex.: compra, ajuste, perda" required /></Field><div className="modal-actions"><button type="button" className="secondary-button" onClick={() => setModal(false)}>Cancelar</button><button className="primary-button">Registrar movimento</button></div></form></Modal>}
   </>;
 }
 
-function QuotesPage({ products, expenses, quotes, profiles, onRun, user, profile, activeDreReport }) {
+function QuotesPage({ products, materials = [], expenses, quotes, profiles, onRun, user, profile, activeDreReport }) {
   const [modal, setModal] = useState(false);
   const [revisionQuote, setRevisionQuote] = useState(null);
+  const [previewQuote, setPreviewQuote] = useState(null);
+  const [customerFilter, setCustomerFilter] = useState('');
+  const [quoteDateFrom, setQuoteDateFrom] = useState('');
+  const [quoteDateTo, setQuoteDateTo] = useState('');
+  const [statusFilter, setStatusFilter] = useState('');
+  const [summaryPeriod, setSummaryPeriod] = useState('month');
+  const [customPeriodStart, setCustomPeriodStart] = useState(`${dateOnlyValue(new Date()).slice(0, 7)}-01`);
+  const [customPeriodEnd, setCustomPeriodEnd] = useState(dateOnlyValue(new Date()));
   const [quoteDraft, setQuoteDraft] = useState({
     customer: '', customerEmail: '', productId: '', quantity: '1', margin: '30',
     unitPrice: '', discountPercent: '0', validityDays: '30', paymentMethod: 'Pix', installments: '1',
   });
+  const [outOfTermQuote, setOutOfTermQuote] = useState(null);
+  const [outOfTermReason, setOutOfTermReason] = useState('');
+  const [exceptionalQuote, setExceptionalQuote] = useState(null);
+  const [exceptionalReason, setExceptionalReason] = useState('');
   const [belowCostQuote, setBelowCostQuote] = useState(null);
   const [shareQuote, setShareQuote] = useState(null);
   const [shareContacts, setShareContacts] = useState([]);
@@ -1037,9 +1858,6 @@ function QuotesPage({ products, expenses, quotes, profiles, onRun, user, profile
   const [shareError, setShareError] = useState('');
   const [contactsLoading, setContactsLoading] = useState(false);
   const [sharing, setSharing] = useState(false);
-  const profileNames = new Map((profiles || []).map((person) => [person.id, person.name || person.email || '']));
-  const quoteCreatorName = (quote) => quote.createdByName || profileNames.get(quote.createdBy) || '—';
-  const quoteApproverName = (quote) => quote.approvedByName || profileNames.get(quote.approvedBy) || '—';
 
   function openQuoteForm(quote = null) {
     setRevisionQuote(quote);
@@ -1073,8 +1891,8 @@ function QuotesPage({ products, expenses, quotes, profiles, onRun, user, profile
       if (field === 'productId' || field === 'margin') {
         const productId = field === 'productId' ? value : current.productId;
         const margin = field === 'margin' ? asNumber(value) : asNumber(current.margin);
-        const product = products.find((item) => item.id === productId);
-        const unitCost = product ? productCost(product, products, expenses, activeDreReport) : 0;
+        const product = eligibleProducts.find((item) => item.id === productId);
+        const unitCost = product ? productCost(product, products, expenses, activeDreReport, materials) : 0;
         return {
           ...current,
           [field]: value,
@@ -1095,7 +1913,7 @@ function QuotesPage({ products, expenses, quotes, profiles, onRun, user, profile
     const margin = asNumber(data.get('margin'));
     const discountPercent = asNumber(data.get('discountPercent'));
     const validityDays = asNumber(data.get('validityDays'));
-    const unitCost = productCost(product, products, expenses, activeDreReport);
+    const unitCost = productCost(product, products, expenses, activeDreReport, materials);
     const suggestedPrice = unitCost * (1 + margin / 100);
     const customPrice = String(data.get('unitPrice') || '').trim();
     const listUnitPrice = roundMoney(customPrice === '' ? suggestedPrice : asNumber(customPrice));
@@ -1220,176 +2038,6 @@ function QuotesPage({ products, expenses, quotes, profiles, onRun, user, profile
     });
   }
 
-  function emailQuote(quote) {
-    const body = [
-      `Orçamento para ${quote.customer}`,
-      `Produto: ${quote.productName}`,
-      `Quantidade: ${quote.quantity}`,
-      `Preço unitário: ${money(quote.unitPrice)}`,
-      `Desconto: ${Number(quote.discountPercent) || 0}% (${money(quote.discountAmount)})`,
-      `Total: ${money(quote.total)}`,
-      `Forma de pagamento: ${quote.paymentMethod || 'A combinar'}`,
-      `Condição de pagamento: ${quote.paymentTerms || 'A combinar'}`,
-      `Data do orçamento: ${dateLabel(quote.createdAt)}`,
-      `Válido até: ${dateOnlyLabel(quote.validUntil)}`,
-    ].join('\n');
-    const subject = `Orçamento para ${quote.customer}`;
-    window.location.href = `mailto:${encodeURIComponent(quote.customerEmail || '')}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
-  }
-
-  async function exportQuotePdf(quote) {
-    await onRun(async () => {
-      const { jsPDF } = await import('jspdf');
-      const pdf = new jsPDF({ unit: 'mm', format: 'a4' });
-      const pageWidth = pdf.internal.pageSize.getWidth();
-      const pageHeight = pdf.internal.pageSize.getHeight();
-      const margin = 18;
-      const contentWidth = pageWidth - margin * 2;
-      let y = 24;
-
-      pdf.setProperties({ title: `Orçamento - ${quote.customer}`, author: 'Atrativa' });
-      pdf.setFont('helvetica', 'bold');
-      pdf.setFontSize(20);
-      pdf.text('ATRATIVA', margin, y);
-      pdf.setFontSize(12);
-      pdf.text('ORÇAMENTO', pageWidth - margin, y, { align: 'right' });
-      y += 7;
-      pdf.setDrawColor(220, 226, 236);
-      pdf.line(margin, y, pageWidth - margin, y);
-      y += 12;
-
-      const addField = (label, value) => {
-        const labelText = `${label}:`;
-        pdf.setFontSize(9);
-        pdf.setFont('helvetica', 'bold');
-        const valueX = margin + pdf.getTextWidth(labelText) + 4;
-        const valueLines = pdf.splitTextToSize(String(value || '—'), pageWidth - margin - valueX);
-        pdf.text(labelText, margin, y);
-        pdf.setFont('helvetica', 'normal');
-        pdf.text(valueLines, valueX, y);
-        y += Math.max(5, valueLines.length * 5) + 3;
-        if (y > pageHeight - margin - 10) {
-          pdf.addPage();
-          y = margin;
-        }
-      };
-
-      addField('Cliente', quote.customer);
-      if (quote.customerEmail) addField('E-mail', quote.customerEmail);
-      addField('Data do orçamento', dateLabel(quote.createdAt));
-      addField('Válido até', dateOnlyLabel(quote.validUntil));
-      addField('Forma de pagamento', quote.paymentMethod || 'A combinar');
-      addField('Condição de pagamento', quote.paymentTerms || 'A combinar');
-
-      y += 3;
-      const columns = [
-        { label: 'Produto', width: 64 },
-        { label: 'Qtd.', width: 16 },
-        { label: 'Preço unit.', width: 30 },
-        { label: 'Desconto', width: 33 },
-        { label: 'Total', width: 31 },
-      ];
-      const rowValues = [
-        quote.productName,
-        String(quote.quantity),
-        money(quote.unitPrice).replace(/\u00a0/g, ' '),
-        `${Number(quote.discountPercent) || 0}% (${money(quote.discountAmount).replace(/\u00a0/g, ' ')})`,
-        money(quote.total).replace(/\u00a0/g, ' '),
-      ];
-      const rowLines = rowValues.map((value, index) => pdf.splitTextToSize(value, columns[index].width - 4));
-      const rowHeight = Math.max(12, ...rowLines.map((lines) => lines.length * 5 + 6));
-      const drawRow = (values, lines, height, header = false) => {
-        let x = margin;
-        columns.forEach((column, index) => {
-          if (header) {
-            pdf.setFillColor(243, 246, 251);
-            pdf.rect(x, y, column.width, height, 'F');
-          }
-          pdf.setDrawColor(220, 226, 236);
-          pdf.rect(x, y, column.width, height);
-          pdf.setFont('helvetica', header ? 'bold' : 'normal');
-          pdf.setFontSize(header ? 8 : 9);
-          pdf.setTextColor(52, 64, 84);
-          pdf.text(lines[index], x + 2, y + 5);
-          x += column.width;
-        });
-        y += height;
-      };
-
-      drawRow(columns.map((column) => column.label), columns.map((column) => [column.label]), 9, true);
-      if (y + rowHeight > pageHeight - margin) {
-        pdf.addPage();
-        y = margin;
-      }
-      drawRow(rowValues, rowLines, rowHeight);
-      y += 12;
-      if (y + 16 > pageHeight - margin) {
-        pdf.addPage();
-        y = margin;
-      }
-      pdf.setFont('helvetica', 'bold');
-      pdf.setFontSize(12);
-      pdf.text(`Total do orçamento: ${money(quote.total).replace(/\u00a0/g, ' ')}`, pageWidth - margin, y, { align: 'right' });
-      y += 9;
-      pdf.setFont('helvetica', 'normal');
-      pdf.setFontSize(9);
-      pdf.text(`Status: ${quote.status === 'effective' ? 'Venda registrada' : 'Aprovado'}`, margin, y);
-      if (Number(quote.revisionNumber) > 1) {
-        pdf.text(`Revisão ${quote.revisionNumber}`, pageWidth - margin, y, { align: 'right' });
-      }
-      y += 9;
-
-      const additionalFields = [
-        ['Criado por', quoteCreatorName(quote)],
-        ['Aprovado por', quoteApproverName(quote)],
-      ].map(([label, value]) => {
-        const labelText = `${label}:`;
-        pdf.setFont('helvetica', 'bold');
-        pdf.setFontSize(9);
-        const valueX = margin + pdf.getTextWidth(labelText) + 4;
-        return {
-          labelText,
-          valueX,
-          valueLines: pdf.splitTextToSize(String(value || '—'), pageWidth - margin - valueX),
-        };
-      });
-      const additionalInfoHeight = 8 + additionalFields.reduce(
-        (height, field) => height + Math.max(5, field.valueLines.length * 5) + 3,
-        0,
-      );
-      if (y + additionalInfoHeight > pageHeight - margin) {
-        pdf.addPage();
-        y = margin;
-      }
-      pdf.setFont('helvetica', 'bold');
-      pdf.setFontSize(10);
-      pdf.text('Informações Adicionais', margin, y);
-      y += 7;
-      additionalFields.forEach((field) => {
-        pdf.setFont('helvetica', 'bold');
-        pdf.setFontSize(9);
-        pdf.text(field.labelText, margin, y);
-        pdf.setFont('helvetica', 'normal');
-        pdf.text(field.valueLines, field.valueX, y);
-        y += Math.max(5, field.valueLines.length * 5) + 3;
-      });
-
-      const safeCustomer = String(quote.customer || 'cliente')
-        .normalize('NFD')
-        .replace(/[\u0300-\u036f]/g, '')
-        .replace(/[^a-z0-9]+/gi, '-')
-        .replace(/^-|-$/g, '')
-        .toLowerCase() || 'cliente';
-      pdf.save(`orcamento-${safeCustomer}.pdf`);
-    }, undefined, {
-      action: 'export',
-      entity: 'quote',
-      entityId: quote.id,
-      sourceScreen: 'orcamentos',
-      summary: `Exportou em PDF o orçamento de ${quote.customer}.`,
-    });
-  }
-
   function quoteSummary(quote) {
     return [
       `Orçamento para ${quote.customer}`,
@@ -1446,46 +2094,208 @@ function QuotesPage({ products, expenses, quotes, profiles, onRun, user, profile
     setSharing(false);
   }
 
+  async function confirmOutOfTermCancel(event) {
+    event.preventDefault();
+    if (!outOfTermQuote) return;
+    const succeeded = await onRun(
+      () => cancelQuoteOutOfTerm(
+        outOfTermQuote,
+        outOfTermReason,
+        user.uid,
+        profile?.name || user.email,
+      ),
+      undefined,
+      {
+        action: 'cancel_out_of_term',
+        entity: 'quote',
+        entityId: outOfTermQuote.id,
+        sourceScreen: 'orcamentos',
+        summary: `Cancelou fora do prazo o orçamento de ${outOfTermQuote.customer} (${outOfTermQuote.productName}): ${outOfTermReason.trim()}.`,
+      },
+    );
+    if (succeeded) {
+      setOutOfTermQuote(null);
+      setOutOfTermReason('');
+    }
+  }
+
+  async function confirmExceptionalCancel(event) {
+    event.preventDefault();
+    if (!exceptionalQuote) return;
+    const succeeded = await onRun(
+      () => cancelQuoteExceptionally(
+        exceptionalQuote,
+        exceptionalReason,
+        user.uid,
+        profile?.name || user.email,
+      ),
+      undefined,
+      {
+        action: 'cancel_exceptionally',
+        entity: 'quote',
+        entityId: exceptionalQuote.id,
+        sourceScreen: 'orcamentos',
+        summary: `Cancelou excepcionalmente o orçamento de ${exceptionalQuote.customer} (${exceptionalQuote.productName}): ${exceptionalReason.trim()}.`,
+      },
+    );
+    if (succeeded) {
+      setExceptionalQuote(null);
+      setExceptionalReason('');
+    }
+  }
+
+  const today = dateOnlyValue(new Date());
+  const summaryPeriodStart = summaryPeriod === 'today'
+    ? today
+    : summaryPeriod === '7days'
+      ? dateOnlyValue(new Date(new Date().getFullYear(), new Date().getMonth(), new Date().getDate() - 6))
+      : summaryPeriod === 'month'
+        ? `${today.slice(0, 7)}-01`
+        : summaryPeriod === 'year'
+          ? `${today.slice(0, 4)}-01-01`
+          : summaryPeriod === 'custom' ? customPeriodStart : '';
+  const summaryPeriodEnd = summaryPeriod === 'custom' ? customPeriodEnd : summaryPeriod === 'all' ? '' : today;
+  const inSummaryPeriod = (value) => {
+    const date = dateFilterValue(value);
+    return Boolean(date)
+      && (!summaryPeriodStart || date >= summaryPeriodStart)
+      && (!summaryPeriodEnd || date <= summaryPeriodEnd);
+  };
+  const summaryMetrics = [
+    { title: 'Realizados', icon: FileText, tone: 'blue', count: quotes.filter((quote) => inSummaryPeriod(quote.createdAt)).length },
+    { title: 'Aprovados', icon: Check, tone: 'green', count: quotes.filter((quote) => inSummaryPeriod(quote.approvedAt)).length },
+    { title: 'Recusados', icon: Ban, tone: 'red', count: quotes.filter((quote) => inSummaryPeriod(quote.rejectedAt)).length },
+    { title: 'Vendidos', icon: ShoppingCart, tone: 'violet', count: quotes.filter((quote) => inSummaryPeriod(quote.soldAt)).length },
+    { title: 'Cancelados excepcionalmente', icon: CircleDollarSign, tone: 'amber', count: quotes.filter((quote) => quote.exceptionalCancelled && inSummaryPeriod(quote.exceptionalCancelledAt || quote.createdAt)).length },
+  ];
   const sortedQuotes = quotes.slice().sort((a, b) => timeValue(b.createdAt) - timeValue(a.createdAt));
-  const draftProduct = products.find((item) => item.id === quoteDraft.productId);
+  const filteredQuotes = sortedQuotes.filter((quote) => {
+    const customerMatches = String(quote.customer || '').toLocaleLowerCase('pt-BR').includes(customerFilter.trim().toLocaleLowerCase('pt-BR'));
+    const quoteDate = dateFilterValue(quote.createdAt);
+    const dateMatches = (!quoteDateFrom || (quoteDate && quoteDate >= quoteDateFrom))
+      && (!quoteDateTo || (quoteDate && quoteDate <= quoteDateTo));
+    const isCancelled = Boolean(quote.exceptionalCancelled || quote.outOfTermCancelled);
+    const expired = isQuoteExpired(quote) && quote.status !== 'effective' && !isCancelled;
+    const quoteStatus = quote.exceptionalCancelled ? 'exceptional'
+      : quote.outOfTermCancelled ? 'out-of-term'
+        : quote.status === 'effective' ? 'sold'
+          : quote.status === 'rejected' ? 'rejected'
+            : quote.status === 'approved' ? 'approved'
+              : expired ? 'expired'
+                : quote.status === 'pending' ? 'pending' : 'open';
+    return customerMatches && dateMatches && (!statusFilter || quoteStatus === statusFilter);
+  });
+  const eligibleProducts = products.filter((item) => item.status !== 'inactive' && item.status !== 'draft');
+  const draftProduct = eligibleProducts.find((item) => item.id === quoteDraft.productId);
   const suggestedUnitPrice = draftProduct
-    ? roundMoney(productCost(draftProduct, products, expenses, activeDreReport) * (1 + asNumber(quoteDraft.margin) / 100))
+    ? roundMoney(productCost(draftProduct, products, expenses, activeDreReport, materials) * (1 + asNumber(quoteDraft.margin) / 100))
     : 0;
   return <>
     <div className="action-row"><div><h2>Simulação e acompanhamento</h2><p className="muted">Crie, aprove e registre a venda de orçamentos dentro do prazo de validade.</p></div><button className="primary-button" onClick={() => openQuoteForm()}><Plus size={17} /> Novo orçamento</button></div>
+    <section className="panel quote-summary">
+      <div className="quote-summary-heading"><div><h2>Indicadores de orçamentos</h2><p className="muted">Totais por data de cada etapa do orçamento.</p></div>
+        <Field label="Período dos indicadores" className="quote-period-field"><select value={summaryPeriod} onChange={(event) => setSummaryPeriod(event.currentTarget.value)}><option value="today">Hoje</option><option value="7days">Últimos 7 dias</option><option value="month">Este mês</option><option value="year">Este ano</option><option value="all">Todo o período</option><option value="custom">Período específico</option></select></Field>
+      </div>
+      {summaryPeriod === 'custom' && <div className="quote-custom-period"><Field label="De"><input type="date" value={customPeriodStart} max={customPeriodEnd || undefined} onChange={(event) => setCustomPeriodStart(event.currentTarget.value)} /></Field><Field label="Até"><input type="date" value={customPeriodEnd} min={customPeriodStart || undefined} onChange={(event) => setCustomPeriodEnd(event.currentTarget.value)} /></Field></div>}
+      <div className="quote-summary-grid">{summaryMetrics.map(({ title, icon: Icon, tone, count }) => <article className={`quote-summary-card ${tone}`} key={title}><div><Icon size={17} /></div><p>{title}</p><strong>{count}</strong></article>)}</div>
+    </section>
+    <section className="panel quote-filters">
+      <h2>Filtros dos orçamentos</h2>
+      <div className="quote-filter-grid">
+        <Field label="Cliente"><input type="search" value={customerFilter} onChange={(event) => setCustomerFilter(event.currentTarget.value)} placeholder="Buscar cliente" /></Field>
+        <Field label="Data de"><input type="date" value={quoteDateFrom} max={quoteDateTo || undefined} onChange={(event) => setQuoteDateFrom(event.currentTarget.value)} /></Field>
+        <Field label="Data até"><input type="date" value={quoteDateTo} min={quoteDateFrom || undefined} onChange={(event) => setQuoteDateTo(event.currentTarget.value)} /></Field>
+        <Field label="Status / ações"><select value={statusFilter} onChange={(event) => setStatusFilter(event.currentTarget.value)}><option value="">Todos os status</option><option value="pending">Pendente</option><option value="approved">Aprovado</option><option value="rejected">Recusado</option><option value="sold">Venda registrada</option><option value="exceptional">Cancelado excepcionalmente</option><option value="out-of-term">Cancelado fora do prazo</option><option value="expired">Vencido</option><option value="open">Em aberto</option></select></Field>
+      </div>
+    </section>
     <div className="quote-info"><Tag size={18} /><span>O preço sugerido considera custo + margem e pode ser editado. Pix é à vista; Cartão e Boleto permitem até 12 parcelas. O desconto é aplicado ao preço unitário e ao total. Se o valor líquido ficar abaixo do custo, será necessária uma justificativa ao registrar a venda.</span></div>
-    <section className="panel table-panel"><div className="table-wrap"><table><thead><tr><th>Cliente</th><th>Produto</th><th>Data</th><th>Validade</th><th>Qtd.</th><th>Pagamento</th><th>Custo unit.</th><th>Preço unit. líquido</th><th>Desconto</th><th>Total</th><th>Status / ações</th><th>Responsáveis</th></tr></thead><tbody>
-      {sortedQuotes.map((quote) => {
-        const expired = isQuoteExpired(quote) && quote.status !== 'effective';
+    <section className="quote-cards" aria-label="Orçamentos">
+      {filteredQuotes.map((quote) => {
+        const isOutOfTermCancelled = Boolean(quote.outOfTermCancelled);
+        const isExceptionallyCancelled = Boolean(quote.exceptionalCancelled);
+        const isCancelled = isOutOfTermCancelled || isExceptionallyCancelled;
+        const expired = isQuoteExpired(quote) && quote.status !== 'effective' && !isCancelled;
+        const canCancelOutOfTerm = !isCancelled
+          && isQuoteExpired(quote)
+          && ['approved', 'effective'].includes(quote.status);
+        const canCancelExceptionally = !isCancelled
+          && ['approved', 'effective'].includes(quote.status);
         const listUnitPrice = Number(quote.listUnitPrice ?? quote.unitPrice);
-        return <tr key={quote.id}>
-          <td><strong>{quote.customer}</strong>{Number(quote.revisionNumber) > 1 && <small className="table-sub">Revisão {quote.revisionNumber}</small>}{quote.customerEmail && <small className="table-sub">{quote.customerEmail}</small>}</td>
-          <td>{quote.productName}</td>
-          <td>{dateLabel(quote.createdAt)}</td>
-          <td>{dateOnlyLabel(quote.validUntil)}</td>
-          <td>{quote.quantity}</td>
-          <td className="quote-payment-cell"><strong>{quote.paymentMethod || '—'}</strong><small className="table-sub">{quote.paymentTerms || '—'}</small></td>
-          <td>{money(quote.unitCost)}</td>
-          <td><strong>{money(quote.unitPrice)}</strong>{listUnitPrice !== Number(quote.unitPrice) && <small className="table-sub">De {money(listUnitPrice)}</small>}{Number(quote.unitPrice) < Number(quote.unitCost) && <small className="table-sub warning-text">Abaixo do custo</small>}</td>
-          <td>{Number(quote.discountPercent) || 0}%<small className="table-sub">{money(quote.discountAmount)}</small></td>
-          <td><strong>{money(quote.total)}</strong>{quote.subtotal != null && Number(quote.subtotal) !== Number(quote.total) && <small className="table-sub">Subtotal {money(quote.subtotal)}</small>}</td>
-          <td><div className="quote-actions">
-            <button type="button" className="secondary-button" onClick={() => emailQuote(quote)}><Mail size={14} /> Preparar e-mail</button>
-            {canChat(profile) && <button type="button" className="secondary-button" onClick={() => openShareDialog(quote)}><MessageCircle size={14} /> Chat</button>}
-            {quote.status === 'effective' && <span className="regular-tag">Venda registrada</span>}
-            {quote.status === 'rejected' && <span className="below-tag">Recusado</span>}
-            {expired && <span className="below-tag">Vencido</span>}
-            {['approved', 'effective'].includes(quote.status) && <button type="button" className="secondary-button" onClick={() => exportQuotePdf(quote)}><Download size={14} /> Exportar PDF</button>}
-            {!expired && quote.status === 'pending' && <button type="button" className="small-primary" onClick={() => approveQuoteItem(quote)}>Aprovar orçamento</button>}
-            {quote.status === 'pending' && <button type="button" className="secondary-button" onClick={() => rejectQuoteItem(quote)}><Ban size={14} /> Recusar orçamento</button>}
-            {!expired && quote.status === 'approved' && <button type="button" className="small-primary" onClick={() => concludeQuote(quote)}>Registrar venda</button>}
-            {quote.status === 'rejected' && <><button type="button" className="secondary-button" onClick={() => openQuoteForm(quote)}><RotateCcw size={14} /> Revisar orçamento</button><button type="button" className="secondary-button" onClick={() => removeRejectedQuote(quote)}><Trash2 size={14} /> Excluir orçamento</button></>}
-            {!['pending', 'approved', 'effective', 'rejected'].includes(quote.status) && <span className="regular-tag">Em aberto</span>}
-          </div></td>
-          <td><div className="quote-responsibles"><div><span>Criado por</span><strong>{quoteCreatorName(quote)}</strong></div><div><span>Aprovado por</span><strong>{quoteApproverName(quote)}</strong></div></div></td>
-        </tr>;
+        const statusLabel = isExceptionallyCancelled ? 'Cancelado excepcionalmente'
+          : isOutOfTermCancelled ? 'Cancelado fora do prazo'
+            : quote.status === 'effective' ? 'Venda registrada'
+              : quote.status === 'rejected' ? 'Recusado'
+                : expired ? 'Vencido'
+                  : quote.status === 'approved' ? 'Aprovado'
+                    : quote.status === 'pending' ? 'Pendente de aprovação' : 'Em aberto';
+        const statusTone = isCancelled || quote.status === 'rejected' || expired ? 'negative'
+          : quote.status === 'effective' ? 'complete'
+            : quote.status === 'approved' ? 'approved' : 'pending';
+        const statusReason = quote.exceptionalCancelReason || quote.outOfTermCancelReason;
+        return <article className="quote-card" key={quote.id}>
+          <header className="quote-card-header">
+            <div className="quote-card-customer">
+              <span className="quote-card-label">Cliente</span>
+              <strong>{quote.customer}</strong>
+              {Number(quote.revisionNumber) > 1 && <small>Revisão {quote.revisionNumber}</small>}
+              {quote.customerEmail && <small>{quote.customerEmail}</small>}
+            </div>
+            <div className="quote-card-status">
+              <span className="quote-card-label">Status</span>
+              <span className={`quote-status-badge ${statusTone}`}>{statusLabel}</span>
+              {statusReason && <small title={statusReason}>{statusReason}</small>}
+            </div>
+            <div className="quote-card-total">
+              <span className="quote-card-label">Valor total</span>
+              <strong>{money(quote.total)}</strong>
+              {quote.subtotal != null && Number(quote.subtotal) !== Number(quote.total) && <small>Subtotal {money(quote.subtotal)}</small>}
+            </div>
+          </header>
+          <div className="quote-card-details">
+            <div className="quote-card-detail">
+              <span>Produto</span>
+              <strong>{quote.productName}</strong>
+            </div>
+            <div className="quote-card-detail">
+              <span>Datas</span>
+              <p><small>Orçamento</small><strong>{dateLabel(quote.createdAt)}</strong></p>
+              <p><small>Válido até</small><strong>{dateOnlyLabel(quote.validUntil)}</strong></p>
+            </div>
+            <div className="quote-card-detail">
+              <span>Quantidade e pagamento</span>
+              <p><small>Quantidade</small><strong>{quote.quantity}</strong></p>
+              <p><small>{quote.paymentMethod || 'Pagamento'}</small><strong>{quote.paymentTerms || '—'}</strong></p>
+            </div>
+            <div className="quote-card-detail">
+              <span>Valores unitários e desconto</span>
+              <p><small>Custo unitário</small><strong>{money(quote.unitCost)}</strong></p>
+              <p><small>Preço unitário líquido</small><strong>{money(quote.unitPrice)}</strong></p>
+              {listUnitPrice !== Number(quote.unitPrice) && <small>Antes do desconto: {money(listUnitPrice)}</small>}
+              <p><small>Desconto</small><strong>{Number(quote.discountPercent) || 0}% · {money(quote.discountAmount)}</strong></p>
+              {Number(quote.unitPrice) < Number(quote.unitCost) && <small className="warning-text">Preço abaixo do custo</small>}
+            </div>
+          </div>
+          <footer className="quote-card-footer">
+            {canChat(profile) && <div className="quote-card-footer-group quote-card-communication" aria-label="Ações de comunicação">
+              <button type="button" className="secondary-button" onClick={() => openShareDialog(quote)}><MessageCircle size={14} /> Chat</button>
+            </div>}
+            <div className="quote-card-footer-group quote-card-management" aria-label="Ações de gestão">
+            {quote.status === 'pending' && <button type="button" className="secondary-button quote-preview-button" title="Visualizar em tela" aria-label="Visualizar em tela" onClick={() => setPreviewQuote(quote)}><Monitor size={15} /></button>}
+            {['approved', 'effective'].includes(quote.status) && <button type="button" className="secondary-button" onClick={() => exportQuotePdf(quote, profiles, onRun)}><Download size={14} /> Exportar PDF</button>}
+            {!isCancelled && !expired && quote.status === 'pending' && <button type="button" className="small-primary" onClick={() => approveQuoteItem(quote)}>Aprovar orçamento</button>}
+            {!isCancelled && quote.status === 'pending' && <button type="button" className="secondary-button quote-reject-button" onClick={() => rejectQuoteItem(quote)}><Ban size={14} /> Recusar orçamento</button>}
+            {!isCancelled && !expired && quote.status === 'approved' && <button type="button" className="small-primary" onClick={() => concludeQuote(quote)}>Registrar venda</button>}
+            {canCancelOutOfTerm && <button type="button" className="secondary-button danger-text" onClick={() => { setOutOfTermQuote(quote); setOutOfTermReason(''); }}><Ban size={14} /> Cancelar fora do prazo</button>}
+            {canCancelExceptionally && <button type="button" className="secondary-button danger-text" onClick={() => { setExceptionalQuote(quote); setExceptionalReason(''); }}><Ban size={14} /> Cancelar excepcionalmente</button>}
+            {!isCancelled && quote.status === 'rejected' && <><button type="button" className="secondary-button" onClick={() => openQuoteForm(quote)}><RotateCcw size={14} /> Revisar orçamento</button><button type="button" className="secondary-button" onClick={() => removeRejectedQuote(quote)}><Trash2 size={14} /> Excluir orçamento</button></>}
+            </div>
+          </footer>
+        </article>;
       })}
-    </tbody></table>{!quotes.length && <div className="empty-state"><FileText size={26} /><p>Nenhum orçamento criado.</p></div>}</div></section>
+      {!filteredQuotes.length && <div className="panel empty-state"><FileText size={26} /><p>{quotes.length ? 'Nenhum orçamento corresponde aos filtros.' : 'Nenhum orçamento criado.'}</p></div>}
+    </section>
+    {outOfTermQuote && <Modal title="Cancelar orçamento fora do prazo" onClose={() => { setOutOfTermQuote(null); setOutOfTermReason(''); }}><form className="modal-form" onSubmit={confirmOutOfTermCancel}><div className="cost-note"><Ban size={18} /><p><strong>{outOfTermQuote.customer}</strong> · {outOfTermQuote.productName} · vencido em {dateOnlyLabel(outOfTermQuote.validUntil)}. Após confirmar, o orçamento não poderá ser editado.</p></div><Field label="Justificativa obrigatória (mínimo 10 caracteres)"><textarea name="justification" required minLength="10" rows="4" value={outOfTermReason} onChange={(event) => setOutOfTermReason(event.currentTarget.value)} placeholder="Informe o motivo do cancelamento fora do prazo…" autoFocus /></Field><div className="modal-actions"><button type="button" className="secondary-button" onClick={() => { setOutOfTermQuote(null); setOutOfTermReason(''); }}>Voltar</button><button className="primary-button" disabled={outOfTermReason.trim().length < 10}><Ban size={15} /> Confirmar cancelamento</button></div></form></Modal>}
+    {exceptionalQuote && <Modal title="Cancelamento excepcional do orçamento" onClose={() => { setExceptionalQuote(null); setExceptionalReason(''); }}><form className="modal-form" onSubmit={confirmExceptionalCancel}><div className="cost-note"><Ban size={18} /><p><strong>{exceptionalQuote.customer}</strong> · {exceptionalQuote.productName}. Este orçamento já foi aprovado ou teve a venda registrada. O cancelamento não poderá ser desfeito.</p></div><Field label="Justificativa obrigatória (mínimo 10 caracteres)"><textarea name="justification" required minLength="10" rows="4" value={exceptionalReason} onChange={(event) => setExceptionalReason(event.currentTarget.value)} placeholder="Informe o motivo do cancelamento excepcional…" autoFocus /></Field><div className="modal-actions"><button type="button" className="secondary-button" onClick={() => { setExceptionalQuote(null); setExceptionalReason(''); }}>Voltar</button><button className="primary-button" disabled={exceptionalReason.trim().length < 10}><Ban size={15} /> Confirmar cancelamento</button></div></form></Modal>}
     {belowCostQuote && <Modal title="Autorizar venda abaixo do custo" onClose={() => setBelowCostQuote(null)}><form className="modal-form" onSubmit={authorizeBelowCost}><div className="cost-note"><ShieldCheck size={18} /><p><strong>{belowCostQuote.productName}</strong> será vendido por {money(belowCostQuote.unitPrice)} por unidade, abaixo do custo de {money(belowCostQuote.unitCost)}. Registre a justificativa para liberar a venda.</p></div><Field label="Justificativa (mínimo 10 caracteres)"><textarea name="justification" required minLength="10" rows="4" autoFocus /></Field><div className="modal-actions"><button type="button" className="secondary-button" onClick={() => setBelowCostQuote(null)}>Cancelar</button><button className="primary-button"><ShieldCheck size={16} /> Registrar venda</button></div></form></Modal>}
     {shareQuote && <Modal title="Compartilhar orçamento pelo chat" onClose={() => !sharing && setShareQuote(null)} closeDisabled={sharing}><form className="modal-form" onSubmit={shareQuoteByChat}>
       {shareError && <p className="error-text" role="alert">{shareError}</p>}
@@ -1493,11 +2303,12 @@ function QuotesPage({ products, expenses, quotes, profiles, onRun, user, profile
       <Field label="Resumo da mensagem"><textarea value={shareText} onChange={(event) => setShareText(event.currentTarget.value)} required maxLength="2000" rows="8" /></Field>
       <div className="modal-actions"><button type="button" className="secondary-button" onClick={() => setShareQuote(null)} disabled={sharing}>Cancelar</button><button className="primary-button" disabled={sharing || contactsLoading || !shareRecipientId || !shareText.trim()}><Send size={16} />{sharing ? 'Enviando…' : 'Enviar pelo chat'}</button></div>
     </form></Modal>}
+    {previewQuote && <Modal title="Visualizar orçamento" onClose={() => setPreviewQuote(null)} className="quote-preview-modal"><QuotePreview quote={previewQuote} pending={previewQuote.status === 'pending'} /></Modal>}
     {modal && <Modal title={revisionQuote ? 'Revisar orçamento' : 'Criar orçamento'} onClose={() => setModal(false)}><form className="modal-form" onSubmit={saveQuote}>
       {revisionQuote && <div className="quote-info"><RotateCcw size={17} /><span>Será criada uma nova versão pendente. O orçamento recusado continuará preservado no histórico.</span></div>}
       <Field label="Cliente"><input name="customer" value={quoteDraft.customer} onChange={(event) => updateQuoteDraft('customer', event.currentTarget.value)} required placeholder="Nome do cliente" /></Field>
       <Field label="E-mail do cliente (opcional)"><input name="customerEmail" type="email" value={quoteDraft.customerEmail} onChange={(event) => updateQuoteDraft('customerEmail', event.currentTarget.value)} placeholder="cliente@empresa.com" /></Field>
-      <Field label="Produto"><select name="productId" required value={quoteDraft.productId} onChange={(event) => updateQuoteDraft('productId', event.currentTarget.value)}><option value="" disabled>Selecione um produto</option>{products.map((item) => <option value={item.id} key={item.id}>{item.name} · custo {money(productCost(item, products, expenses, activeDreReport))} · estoque {item.stock}</option>)}</select></Field>
+      <Field label="Produto"><select name="productId" required value={quoteDraft.productId} onChange={(event) => updateQuoteDraft('productId', event.currentTarget.value)}><option value="" disabled>Selecione um produto</option>{eligibleProducts.map((item) => <option value={item.id} key={item.id}>{item.name} · custo {money(productCost(item, products, expenses, activeDreReport, materials))} · estoque {item.stock}</option>)}</select></Field>
       <div className="field-grid"><Field label="Quantidade"><input name="quantity" type="number" min="1" step="1" required value={quoteDraft.quantity} onChange={(event) => updateQuoteDraft('quantity', event.currentTarget.value)} /></Field><Field label="Margem desejada (%)"><input name="margin" type="number" min="0" step="0.1" value={quoteDraft.margin} onChange={(event) => updateQuoteDraft('margin', event.currentTarget.value)} /></Field></div>
       <Field label="Preço unitário antes do desconto (R$)"><input name="unitPrice" type="number" min="0" step="0.01" required value={quoteDraft.unitPrice} onChange={(event) => updateQuoteDraft('unitPrice', event.currentTarget.value)} /></Field>
       <p className="muted">Preço sugerido (custo + margem): <strong>{money(suggestedUnitPrice)}</strong> <button type="button" className="text-button" onClick={() => updateQuoteDraft('unitPrice', String(suggestedUnitPrice))}>Usar preço sugerido</button></p>
@@ -1514,20 +2325,84 @@ function SalesPage({ sales }) {
   return <><div className="sales-summary"><div className="metric-icon green"><BadgeDollarSign size={20} /></div><div><span>Faturamento registrado</span><strong>{money(total)}</strong></div><div className="summary-divider" /><div><span>Vendas concluídas</span><strong>{sales.length}</strong></div></div><section className="panel table-panel"><div className="panel-heading"><div><h2>Histórico de vendas</h2><p className="muted">Somente vendas efetivamente concluídas a partir dos orçamentos.</p></div></div><SalesTable sales={sales.slice().sort((a, b) => timeValue(b.createdAt) - timeValue(a.createdAt))} empty="As vendas serão exibidas após efetivar um orçamento." /></section></>;
 }
 
-function BillingPage({ sales, onRun, user, profile }) {
+function BillingPage({ sales, quotes, profiles, onRun, user, profile }) {
   const [invoiceSale, setInvoiceSale] = useState(null);
+  const [previewQuote, setPreviewQuote] = useState(null);
   const [invoiceMode, setInvoiceMode] = useState('validate');
   const [invoiceKey, setInvoiceKey] = useState('');
   const [invoiceNumber, setInvoiceNumber] = useState('');
   const [invoiceError, setInvoiceError] = useState('');
   const [invoiceNotice, setInvoiceNotice] = useState('');
-  const total = sales.reduce((sum, sale) => sum + (Number(sale.total) || 0), 0);
-  const validatedSales = sales.filter((sale) => isSaleInvoiceValidated(sale) && !isSaleInvoiceCancelled(sale));
-  const pendingSales = sales.filter((sale) => !isSaleInvoiceValidated(sale) && !isSaleInvoiceCancelled(sale)).length;
-  const orderedSales = sales.slice().sort((a, b) => timeValue(b.createdAt || b.soldAt) - timeValue(a.createdAt || a.soldAt));
+  const [customerFilter, setCustomerFilter] = useState('');
+  const [saleDateFrom, setSaleDateFrom] = useState('');
+  const [saleDateTo, setSaleDateTo] = useState('');
+  const [invoiceStatusFilter, setInvoiceStatusFilter] = useState('');
+  const [summaryPeriod, setSummaryPeriod] = useState('month');
+  const [customPeriodStart, setCustomPeriodStart] = useState(`${dateOnlyValue(new Date()).slice(0, 7)}-01`);
+  const [customPeriodEnd, setCustomPeriodEnd] = useState(dateOnlyValue(new Date()));
   const validKey = isValidInvoiceAccessKey(invoiceKey);
   const validInvoiceNumber = isInvoiceNumberProvided(invoiceNumber);
-
+  const cancelledQuoteMap = new Map(
+    (quotes || [])
+      .filter((quote) => quote.outOfTermCancelled)
+      .map((quote) => [quote.id, quote]),
+  );
+  const exceptionallyCancelledQuoteMap = new Map(
+    (quotes || [])
+      .filter((quote) => quote.exceptionalCancelled)
+      .map((quote) => [quote.id, quote]),
+  );
+  const invoiceRows = sales.map((sale) => {
+    const validated = isSaleInvoiceValidated(sale);
+    const cancelled = isSaleInvoiceCancelled(sale);
+    const linkedCancelledQuote = sale.quoteOutOfTermCancelled
+      || cancelledQuoteMap.has(sale.quoteId)
+      || (quotes || []).some((quote) => quote.outOfTermCancelled && quote.saleId === sale.id);
+    const linkedExceptionalCancellation = sale.quoteExceptionallyCancelled
+      || exceptionallyCancelledQuoteMap.has(sale.quoteId)
+      || (quotes || []).some((quote) => quote.exceptionalCancelled && quote.saleId === sale.id);
+    const mustCancelEmittedInvoice = (linkedCancelledQuote || linkedExceptionalCancellation) && validated && !cancelled;
+    const blockEmissionDueToQuoteCancel = (linkedCancelledQuote || linkedExceptionalCancellation) && !validated && !cancelled;
+    const status = cancelled ? 'cancelled'
+      : mustCancelEmittedInvoice ? 'cancellation-pending'
+        : blockEmissionDueToQuoteCancel ? 'blocked'
+          : validated ? 'validated' : 'pending';
+    return {
+      sale, validated, cancelled, linkedExceptionalCancellation,
+      mustCancelEmittedInvoice, blockEmissionDueToQuoteCancel, status,
+    };
+  }).sort((a, b) => timeValue(b.sale.createdAt || b.sale.soldAt) - timeValue(a.sale.createdAt || a.sale.soldAt));
+  const today = dateOnlyValue(new Date());
+  const summaryPeriodStart = summaryPeriod === 'today'
+    ? today
+    : summaryPeriod === '7days'
+      ? dateOnlyValue(new Date(new Date().getFullYear(), new Date().getMonth(), new Date().getDate() - 6))
+      : summaryPeriod === 'month'
+        ? `${today.slice(0, 7)}-01`
+        : summaryPeriod === 'year'
+          ? `${today.slice(0, 4)}-01-01`
+          : summaryPeriod === 'custom' ? customPeriodStart : '';
+  const summaryPeriodEnd = summaryPeriod === 'custom' ? customPeriodEnd : summaryPeriod === 'all' ? '' : today;
+  const inSummaryPeriod = (sale) => {
+    if (summaryPeriod === 'all') return true;
+    const date = dateFilterValue(sale.createdAt || sale.soldAt);
+    return Boolean(date)
+      && (!summaryPeriodStart || date >= summaryPeriodStart)
+      && (!summaryPeriodEnd || date <= summaryPeriodEnd);
+  };
+  const summaryRows = invoiceRows.filter(({ sale }) => inSummaryPeriod(sale));
+  const total = summaryRows.reduce((sum, { sale }) => sum + (Number(sale.total) || 0), 0);
+  const validatedSales = summaryRows.filter(({ validated, cancelled }) => validated && !cancelled);
+  const pendingSales = summaryRows.filter(({ status }) => status === 'pending').length;
+  const cancelledSales = summaryRows.filter(({ cancelled }) => cancelled).length;
+  const pendingCancellationSales = summaryRows.filter(({ mustCancelEmittedInvoice }) => mustCancelEmittedInvoice).length;
+  const filteredInvoiceRows = invoiceRows.filter(({ sale, status }) => {
+    const customerMatches = String(sale.customer || '').toLocaleLowerCase('pt-BR').includes(customerFilter.trim().toLocaleLowerCase('pt-BR'));
+    const saleDate = dateFilterValue(sale.createdAt || sale.soldAt);
+    const dateMatches = (!saleDateFrom || (saleDate && saleDate >= saleDateFrom))
+      && (!saleDateTo || (saleDate && saleDate <= saleDateTo));
+    return customerMatches && dateMatches && (!invoiceStatusFilter || status === invoiceStatusFilter);
+  });
   function openInvoice(sale, mode = 'validate') {
     setInvoiceSale(sale);
     setInvoiceMode(mode);
@@ -1579,6 +2454,7 @@ function BillingPage({ sales, onRun, user, profile }) {
 
   async function saveInvoice(event) {
     event.preventDefault();
+    if (invoiceMode === 'consult') return;
     const cancelling = invoiceMode === 'cancel';
     if (!validKey) {
       setInvoiceError(`Informe uma chave de acesso${cancelling ? ' da NF de cancelamento' : ''} com exatamente 44 dígitos.`);
@@ -1613,51 +2489,96 @@ function BillingPage({ sales, onRun, user, profile }) {
 
   return <>
     <div className="welcome-row"><div><h2>Notas fiscais das vendas</h2><p className="muted">Vendas registradas a partir de orçamentos concluídos.</p></div></div>
-    <div className="metric-grid billing-metric-grid">
-      <article className="metric-card"><div className="metric-icon green"><BadgeDollarSign size={19} /></div><p>Faturamento total</p><strong>{money(total)}</strong><small>{sales.length} vendas registradas</small></article>
-      <article className="metric-card"><div className="metric-icon blue"><FileText size={19} /></div><p>Notas validadas</p><strong>{validatedSales.length}</strong><small>Com chave de acesso registrada</small></article>
-      <article className="metric-card"><div className="metric-icon amber"><ClipboardList size={19} /></div><p>Pendentes de NF</p><strong>{pendingSales}</strong><small>Vendas sem validação registrada</small></article>
-    </div>
-    <section className="panel table-panel"><div className="panel-heading"><div><h2>Vendas para faturamento</h2><p className="muted">Informe a chave da nota emitida e confirme sua autorização no portal oficial da SEF/SC.</p></div></div>
-      <div className="table-wrap"><table><thead><tr><th>Produto</th><th>Cliente</th><th>Data da venda</th><th>Total</th><th>Nº NF</th><th>Nota fiscal</th><th>Ação</th></tr></thead><tbody>
-        {orderedSales.map((sale) => {
-          const validated = isSaleInvoiceValidated(sale);
-          const cancelled = isSaleInvoiceCancelled(sale);
-          return <tr key={sale.id}>
-            <td><strong>{sale.productName}</strong></td>
-            <td>{sale.customer || '—'}</td>
-            <td>{dateLabel(sale.createdAt || sale.soldAt)}</td>
-            <td><strong>{money(sale.total)}</strong></td>
-            <td><strong>{sale.invoiceNumber || '—'}</strong>{cancelled && <small className="table-sub">Cancelamento: {sale.invoiceCancellationNumber}</small>}</td>
-            <td>{cancelled
-              ? <span className="below-tag invoice-status">NF cancelada</span>
-              : validated
-              ? <span className="regular-tag invoice-status"><Check size={13} /> NF validada</span>
-              : <span className="below-tag invoice-status">Pendente</span>}</td>
-            <td><div className="button-group invoice-row-actions">
-              <button className="secondary-button" onClick={() => openInvoice(sale)} disabled={validated || cancelled}><FileText size={15} /> Validar NF</button>
-              {validated && !cancelled && <button className="secondary-button" onClick={() => openInvoice(sale, 'cancel')}><Ban size={14} /> Cancelar NF</button>}
-              {cancelled && <span className="below-tag">Encerrada</span>}
-            </div></td>
-          </tr>;
-        })}
-      </tbody></table>{!sales.length && <div className="empty-state"><ShoppingCart size={26} /><p>As vendas concluídas dos orçamentos aparecerão aqui.</p></div>}</div>
+    <section className="panel invoice-summary-filter">
+      <div className="invoice-summary-heading"><div><h2>Indicadores de faturamento</h2><p className="muted">Os indicadores consideram a data da venda.</p></div>
+        <Field label="Período dos indicadores" className="invoice-period-field"><select value={summaryPeriod} onChange={(event) => setSummaryPeriod(event.currentTarget.value)}><option value="today">Hoje</option><option value="7days">Últimos 7 dias</option><option value="month">Este mês</option><option value="year">Este ano</option><option value="all">Todo o período</option><option value="custom">Período específico</option></select></Field>
+      </div>
+      {summaryPeriod === 'custom' && <div className="invoice-custom-period"><Field label="De"><input type="date" value={customPeriodStart} max={customPeriodEnd || undefined} onChange={(event) => setCustomPeriodStart(event.currentTarget.value)} /></Field><Field label="Até"><input type="date" value={customPeriodEnd} min={customPeriodStart || undefined} onChange={(event) => setCustomPeriodEnd(event.currentTarget.value)} /></Field></div>}
+      <div className="metric-grid billing-metric-grid">
+        <article className="metric-card"><div className="metric-icon green"><BadgeDollarSign size={19} /></div><p>Faturamento total</p><strong>{money(total)}</strong><small>{summaryRows.length} vendas no período</small></article>
+        <article className="metric-card"><div className="metric-icon blue"><FileText size={19} /></div><p>Notas validadas</p><strong>{validatedSales.length}</strong><small>Com chave de acesso registrada</small></article>
+        <article className="metric-card"><div className="metric-icon amber"><ClipboardList size={19} /></div><p>Pendentes de NF</p><strong>{pendingSales}</strong><small>Vendas sem validação registrada</small></article>
+        <article className="metric-card"><div className="metric-icon red"><Ban size={19} /></div><p>Notas canceladas</p><strong>{cancelledSales}</strong><small>Cancelamentos registrados</small></article>
+        <article className="metric-card"><div className="metric-icon violet"><RotateCcw size={19} /></div><p>Pendentes de cancelamento</p><strong>{pendingCancellationSales}</strong><small>NF de venda ainda não cancelada</small></article>
+      </div>
     </section>
-    {invoiceSale && <Modal title={invoiceMode === 'cancel' ? 'Cancelar NF validada' : 'Validar NF'} onClose={closeInvoice} className="invoice-modal">
+    <section className="panel invoice-filters">
+      <h2>Filtros de faturamento</h2>
+      <div className="invoice-filter-grid">
+        <Field label="Cliente"><input type="search" value={customerFilter} onChange={(event) => setCustomerFilter(event.currentTarget.value)} placeholder="Buscar cliente" /></Field>
+        <Field label="Data de"><input type="date" value={saleDateFrom} max={saleDateTo || undefined} onChange={(event) => setSaleDateFrom(event.currentTarget.value)} /></Field>
+        <Field label="Data até"><input type="date" value={saleDateTo} min={saleDateFrom || undefined} onChange={(event) => setSaleDateTo(event.currentTarget.value)} /></Field>
+        <Field label="Status"><select value={invoiceStatusFilter} onChange={(event) => setInvoiceStatusFilter(event.currentTarget.value)}><option value="">Todos os status</option><option value="pending">Pendente de NF</option><option value="validated">NF validada</option><option value="cancellation-pending">Pendente de cancelamento</option><option value="cancelled">NF cancelada</option><option value="blocked">Validação bloqueada</option></select></Field>
+      </div>
+    </section>
+    <section className="panel table-panel invoice-list-panel"><div className="panel-heading"><div><h2>Vendas para faturamento</h2><p className="muted">Informe a chave da nota emitida e confirme sua autorização no portal oficial da SEF/SC.</p></div></div>
+      <div className="invoice-cards">
+        {filteredInvoiceRows.map(({ sale, validated, cancelled, linkedExceptionalCancellation, mustCancelEmittedInvoice, blockEmissionDueToQuoteCancel }) => {
+          const approvedQuote = (quotes || []).find((quote) => quote.id === sale.quoteId || quote.saleId === sale.id);
+          const hasApprovedQuote = approvedQuote
+            && (approvedQuote.approvedAt || ['approved', 'effective'].includes(approvedQuote.status));
+          const statusLabel = cancelled ? 'NF cancelada'
+            : mustCancelEmittedInvoice ? 'Pendente de cancelamento'
+              : blockEmissionDueToQuoteCancel ? 'Orçamento cancelado — validação de NF bloqueada'
+                : validated ? 'NF validada' : 'Pendente de NF';
+          const statusTone = cancelled ? 'cancelled'
+            : mustCancelEmittedInvoice || blockEmissionDueToQuoteCancel ? 'warning'
+              : validated ? 'validated' : 'pending';
+          const protocolOrCancellation = cancelled
+            ? `Cancelamento registrado${sale.invoiceCancellationNumber ? ` · NF ${sale.invoiceCancellationNumber}` : ''}`
+            : mustCancelEmittedInvoice ? 'Cancelamento pendente'
+              : sale.invoiceAccessKey ? `Chave final ${String(sale.invoiceAccessKey).slice(-4)}` : '—';
+          return <article className="invoice-card" key={sale.id}>
+            <header className="invoice-card-header">
+              <div className="invoice-card-customer">
+                <strong>{sale.customer || '—'}</strong>
+                <span>·</span>
+                <strong>{sale.productName || 'Produto não informado'}</strong>
+              </div>
+              <span className={`invoice-card-status ${statusTone}`} role={mustCancelEmittedInvoice || blockEmissionDueToQuoteCancel ? 'alert' : undefined}>
+                {validated && !cancelled && !mustCancelEmittedInvoice ? <Check size={14} /> : null}
+                {statusLabel}
+              </span>
+              <strong className="invoice-card-total">{money(sale.total)}</strong>
+            </header>
+            <div className="invoice-card-details">
+              <div className="invoice-card-field"><span>Data da venda</span><strong>{dateLabel(sale.createdAt || sale.soldAt)}</strong></div>
+              <div className="invoice-card-field"><span>Nº NF</span><strong>{sale.invoiceNumber || '—'}</strong>{cancelled && sale.invoiceCancellationNumber && <small>Cancelamento: NF {sale.invoiceCancellationNumber}</small>}</div>
+              <div className="invoice-card-field"><span>Protocolo / cancelamento</span><strong>{protocolOrCancellation}</strong></div>
+            </div>
+            {linkedExceptionalCancellation && !cancelled && <div className="invoice-card-warning" role="alert"><strong>Aviso:</strong> Este orçamento teve um cancelamento excepcional. {validated ? 'A nota fiscal precisa ser cancelada.' : 'A validação da nota fiscal está bloqueada.'}</div>}
+            <footer className="invoice-card-footer">
+              <div className="invoice-card-actions invoice-card-actions-secondary" aria-label="Consulta e documentos">
+                <button type="button" className="secondary-button" onClick={() => openInvoice(sale, validated ? 'consult' : 'validate')}><ShieldCheck size={15} /> Consultar SEF/SC</button>
+                {hasApprovedQuote && <button type="button" className="secondary-button invoice-preview-button" title="Visualizar em tela" aria-label="Visualizar orçamento em tela" onClick={() => setPreviewQuote(approvedQuote)}><Monitor size={15} /></button>}
+                {hasApprovedQuote && <button type="button" className="secondary-button" onClick={() => exportQuotePdf(approvedQuote, profiles, onRun, 'faturamento')}><Download size={14} /> Exportar PDF</button>}
+              </div>
+              <div className="invoice-card-actions invoice-card-actions-primary" aria-label="Ações de faturamento">
+                <button type="button" className="primary-button invoice-validate-button" onClick={() => openInvoice(sale)} disabled={validated || cancelled || blockEmissionDueToQuoteCancel}><FileText size={15} /> Validar NF</button>
+                {validated && !cancelled && <button type="button" className="secondary-button invoice-cancel-button" onClick={() => openInvoice(sale, 'cancel')}><Ban size={14} /> Cancelar NF</button>}
+              </div>
+            </footer>
+          </article>;
+        })}
+        {!filteredInvoiceRows.length && <div className="empty-state"><ShoppingCart size={26} /><p>{sales.length ? 'Nenhuma venda corresponde aos filtros.' : 'As vendas concluídas dos orçamentos aparecerão aqui.'}</p></div>}
+      </div>
+    </section>
+    {previewQuote && <Modal title="Visualizar orçamento aprovado" onClose={() => setPreviewQuote(null)} className="quote-preview-modal"><QuotePreview quote={previewQuote} /></Modal>}
+    {invoiceSale && <Modal title={invoiceMode === 'cancel' ? 'Cancelar NF validada' : invoiceMode === 'consult' ? 'Consultar nota fiscal na SEF/SC' : 'Validar NF'} onClose={closeInvoice} className="invoice-modal">
       <form className="modal-form" onSubmit={saveInvoice}>
         <div className="quote-info"><FileText size={18} /><span><strong>{invoiceSale.customer || invoiceSale.productName}</strong> · {invoiceSale.productName} · {money(invoiceSale.total)}.{invoiceMode === 'cancel' ? ` Informe o número e a chave de acesso da NF de cancelamento (NF original nº ${invoiceSale.invoiceNumber || '—'}).` : ''}</span></div>
         <Field label={invoiceMode === 'cancel' ? 'Número da nota de cancelamento' : 'Número da nota fiscal'}>
-          <input value={invoiceNumber} onChange={(event) => { setInvoiceNumber(event.currentTarget.value); setInvoiceError(''); }} required autoComplete="off" inputMode="numeric" placeholder={invoiceMode === 'cancel' ? 'Informe o número da NF de cancelamento' : 'Informe o número da NF'} />
+          <input value={invoiceNumber} onChange={(event) => { setInvoiceNumber(event.currentTarget.value); setInvoiceError(''); }} readOnly={invoiceMode === 'consult'} required autoComplete="off" inputMode="numeric" placeholder={invoiceMode === 'cancel' ? 'Informe o número da NF de cancelamento' : 'Informe o número da NF'} />
         </Field>
         <Field label={`Chave de acesso da NF-e${invoiceMode === 'cancel' ? ' de cancelamento' : ''} (44 dígitos)`}>
-          <input className="invoice-key-input" value={invoiceKey} onChange={(event) => updateInvoiceKey(event.currentTarget.value)} inputMode="numeric" autoComplete="off" placeholder="Digite ou cole a chave de acesso" aria-describedby="invoice-key-hint" aria-invalid={Boolean(invoiceKey) && !validKey} />
+          <input className="invoice-key-input" value={invoiceKey} onChange={(event) => updateInvoiceKey(event.currentTarget.value)} readOnly={invoiceMode === 'consult'} inputMode="numeric" autoComplete="off" placeholder="Digite ou cole a chave de acesso" aria-describedby="invoice-key-hint" aria-invalid={Boolean(invoiceKey) && !validKey} />
         </Field>
         <p id="invoice-key-hint" className={`invoice-key-hint ${invoiceKey && !validKey ? 'error-text' : 'muted'}`}>{invoiceKey.length}/44 dígitos{invoiceKey && !validKey ? ' · a chave deve conter exatamente 44 dígitos numéricos.' : ''}</p>
-        <div className="invoice-consultation-note"><ShieldCheck size={17} /><span>A consulta pública será aberta em outra aba. O registro fica disponível quando a chave tiver 44 dígitos e o número da nota estiver informado.</span></div>
+        <div className="invoice-consultation-note"><ShieldCheck size={17} /><span>A consulta pública será aberta em outra aba. {invoiceMode === 'consult' ? 'A chave registrada será copiada para informar no portal.' : 'O registro fica disponível quando a chave tiver 44 dígitos e o número da nota estiver informado.'}</span></div>
         {invoiceError && <p className="error-text" role="alert">{invoiceError}</p>}
         {invoiceNotice && <p className="success-text" role="status">{invoiceNotice}</p>}
         <button type="button" className="secondary-button invoice-consult-button" onClick={consultSefaz} disabled={!validKey}><ShieldCheck size={16} /> Consultar chave na SEF/SC</button>
-        <div className="modal-actions"><button type="button" className="secondary-button" onClick={closeInvoice}>Fechar</button><button className="primary-button" disabled={!validKey || !validInvoiceNumber}><Check size={16} /> {invoiceMode === 'cancel' ? 'Cancelar NF validada' : 'Registrar NF validada'}</button></div>
+        <div className="modal-actions"><button type="button" className="secondary-button" onClick={closeInvoice}>Fechar</button>{invoiceMode !== 'consult' && <button className="primary-button" disabled={!validKey || !validInvoiceNumber}><Check size={16} /> {invoiceMode === 'cancel' ? 'Cancelar NF validada' : 'Registrar NF validada'}</button>}</div>
       </form>
     </Modal>}
   </>;

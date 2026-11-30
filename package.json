@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "build:demo": "vite build --mode demo",
+    "build:demo": "vite build --mode demo --base ./",
+    "build:live": "vite build --base ./",
     "preview": "vite preview"
   },
   "dependencies": {
@@ -20,6 +21,7 @@
   },
   "devDependencies": {
     "@vitejs/plugin-react": "^4.3.4",
+    "supabase": "^3.4.0",
     "vite": "^6.0.5"
   }
 }

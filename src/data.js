@@ -42,6 +42,10 @@ const makeSeedData = () => {
       { id: 'movimento-caneca-inicial', productId: 'produto-caneca', productName: 'Caneca artesanal', type: 'in', quantity: 14, reason: 'Estoque inicial', createdAt: now, createdBy: demoAdmin.uid },
       { id: 'movimento-caneca-venda', productId: 'produto-caneca', productName: 'Caneca artesanal', type: 'sale', quantity: 2, reason: 'Venda realizada', createdAt: now, createdBy: demoAdmin.uid },
     ],
+    stockReportProducts: [],
+    stockReportMovements: [],
+    materials: [],
+    materialMovements: [],
     profiles: [
       { id: demoAdmin.uid, name: 'Administrador demonstração', email: demoAdmin.email, role: 'admin', permissions: ['painel', 'produtos', 'estoque', 'orcamentos', 'vendas', 'despesas', 'historico', 'chat', 'perfis'], active: true, whatsappPhone: '', whatsappOptIn: false, createdAt: now },
       { id: demoColleague.uid, name: 'Colega demonstração', email: demoColleague.email, role: 'custom', permissions: ['historico', 'chat'], active: true, whatsappPhone: '', whatsappOptIn: false, createdAt: now },
@@ -69,6 +73,10 @@ function readData() {
     if (!Array.isArray(data.auditLogs)) data.auditLogs = [];
     if (!Array.isArray(data.chatConversations)) data.chatConversations = [];
     if (!Array.isArray(data.chatMessages)) data.chatMessages = [];
+    if (!Array.isArray(data.stockReportProducts)) data.stockReportProducts = [];
+    if (!Array.isArray(data.stockReportMovements)) data.stockReportMovements = [];
+    if (!Array.isArray(data.materials)) data.materials = [];
+    if (!Array.isArray(data.materialMovements)) data.materialMovements = [];
     if (!Array.isArray(data.profiles)) data.profiles = [];
     if (!data.profiles.some((profile) => profile.id === demoAnalyst.uid)) {
       data.profiles.push({
@@ -182,6 +190,56 @@ export async function addDoc(reference, value) {
   });
   if (error) throw error;
   return document;
+}
+
+export async function adjustMaterialStock(materialId, quantity, type, reason, actorId, actorName) {
+  if (demoMode) {
+    writeData((data) => {
+      const material = data.materials.find((item) => item.id === materialId);
+      if (!material) throw new Error('Material não encontrado.');
+      if (!(quantity > 0) || !['in', 'out'].includes(type) || !reason.trim()) {
+        throw new Error('Movimentação de material inválida.');
+      }
+      const nextStock = Number(material.stock || 0) + (type === 'in' ? quantity : -quantity);
+      if (nextStock < 0) throw new Error('Saldo de material insuficiente.');
+      material.stock = nextStock;
+      data.materialMovements.push({
+        id: makeId(),
+        materialId,
+        materialName: material.name,
+        type,
+        quantity,
+        reason: reason.trim(),
+        createdAt: timestamp(),
+        createdBy: actorId,
+        createdByName: actorName || 'Usuário',
+      });
+    });
+    return;
+  }
+  const { error } = await supabase.rpc('adjust_material_stock', {
+    target_material_id: materialId,
+    movement_quantity: quantity,
+    movement_type: type,
+    movement_reason: reason,
+  });
+  if (error) throw error;
+}
+
+export async function deleteMaterial(materialId) {
+  if (demoMode) {
+    writeData((data) => {
+      if (data.products.some((product) => (product.composition?.materials || [])
+        .some((item) => item.materialId === materialId))) {
+        throw new Error('Este material está vinculado a um produto acabado.');
+      }
+      data.materials = data.materials.filter((item) => item.id !== materialId);
+      data.materialMovements = data.materialMovements.filter((item) => item.materialId !== materialId);
+    });
+    return;
+  }
+  const { error } = await supabase.rpc('delete_material', { target_material_id: materialId });
+  if (error) throw error;
 }
 
 export async function setDoc(reference, value) {
@@ -497,6 +555,135 @@ export async function importStockBatch(groups, fileName, userId, actorName) {
   if (error) throw error;
 }
 
+export async function listStockReportProducts() {
+  if (demoMode) return readData().stockReportProducts;
+  const { data, error } = await supabase.from('app_records')
+    .select('id, data').eq('collection_name', 'stockReportProducts');
+  if (error) throw error;
+  return (data || []).map((row) => ({ id: row.id, ...(row.data || {}) }));
+}
+
+export async function deleteStockReportProduct(code) {
+  const productCode = String(code || '').trim();
+  if (!productCode || productCode.length > 100) throw new Error('Código do produto importado inválido.');
+  if (demoMode) {
+    writeData((data) => {
+      const productIndex = data.stockReportProducts.findIndex((item) => item.code === productCode);
+      if (productIndex < 0) throw new Error('Produto importado não encontrado.');
+      data.stockReportProducts.splice(productIndex, 1);
+      data.stockReportMovements = data.stockReportMovements
+        .filter((item) => item.productCode !== productCode);
+    });
+    return;
+  }
+  const { error } = await supabase.rpc('delete_stock_report_product', {
+    target_code: productCode,
+  });
+  if (error) throw error;
+}
+
+export async function importStockReportBatch(products, movements, actorId, actorName) {
+  if (products.length > 500 || movements.length > 500 || (!products.length && !movements.length)) {
+    throw new Error('O lote do relatório deve conter até 500 produtos e 500 movimentações.');
+  }
+  for (const product of products) {
+    if (!Number.isFinite(Number(product.finalBalance)) || Number(product.finalBalance) < 0) {
+      throw new Error(`Saldo final inválido para o material ${product.code || '(sem código)'}.`);
+    }
+    if (product.lastUnitCost != null
+      && (!Number.isFinite(Number(product.lastUnitCost)) || Number(product.lastUnitCost) < 0)) {
+      throw new Error(`Custo unitário inválido para o material ${product.code || '(sem código)'}.`);
+    }
+  }
+  if (demoMode) {
+    writeData((data) => {
+      for (const product of products) {
+        const index = data.stockReportProducts.findIndex((item) => item.code === product.code);
+        const next = { ...product, id: `erp-stock-product-${product.code}` };
+        if (index < 0) data.stockReportProducts.push(next);
+        else data.stockReportProducts[index] = next;
+
+        const matchingMaterials = data.materials.filter((item) => String(item.sku || '').trim() === product.code);
+        if (matchingMaterials.length > 1) {
+          throw new Error(`O código ${product.code} está associado a mais de um material.`);
+        }
+        const material = matchingMaterials[0];
+        const materialName = String(product.description || '').trim() || product.code;
+        const stock = Number(product.finalBalance);
+        const unitCost = product.lastUnitCost == null
+          ? Number(material?.unitCost) || 0
+          : Number(product.lastUnitCost);
+        let materialId;
+        if (material) {
+          materialId = material.id;
+          material.name = materialName;
+          material.stock = stock;
+          material.unitCost = unitCost;
+          material.updatedAt = timestamp();
+        } else {
+          materialId = makeId();
+          data.materials.push({
+            id: materialId,
+            name: materialName,
+            sku: product.code,
+            category: 'raw',
+            stock,
+            minimumStock: 0,
+            unit: 'un',
+            supplier: '',
+            unitCost,
+            active: true,
+            createdAt: timestamp(),
+          });
+        }
+
+        const importKey = JSON.stringify([
+          product.code,
+          product.lastEntryDate || '',
+          stock,
+          product.lastUnitCost == null ? null : Number(product.lastUnitCost),
+        ]);
+        const movementIndex = data.materialMovements.findIndex((item) => item.importKey === importKey);
+        const existingMovement = movementIndex < 0 ? null : data.materialMovements[movementIndex];
+        const movement = {
+          id: existingMovement?.id || makeId(),
+          materialId,
+          materialName,
+          type: 'import',
+          quantity: stock,
+          importKey,
+          reason: 'Importação Êxitho — saldo consolidado',
+          createdAt: existingMovement?.createdAt || timestamp(),
+          createdBy: existingMovement?.createdBy || actorId || 'Usuário',
+          createdByName: existingMovement?.createdByName || actorName || 'Usuário',
+        };
+        if (movementIndex < 0) data.materialMovements.push(movement);
+        else data.materialMovements[movementIndex] = movement;
+      }
+      for (const movement of movements) {
+        const key = JSON.stringify([
+          movement.productCode,
+          movement.date,
+          movement.document,
+          movement.purpose,
+          movement.entryQuantity,
+          movement.exitQuantity,
+        ]);
+        const index = data.stockReportMovements.findIndex((item) => item.deduplicationKey === key);
+        const next = { ...movement, id: `erp-stock-movement-${index < 0 ? data.stockReportMovements.length : index}`, deduplicationKey: key };
+        if (index < 0) data.stockReportMovements.push(next);
+        else data.stockReportMovements[index] = next;
+      }
+    });
+    return;
+  }
+  const { error } = await supabase.rpc('import_stock_report_batch', {
+    p_products: products,
+    p_movements: movements,
+  });
+  if (error) throw error;
+}
+
 export async function finalizeQuoteSale(quote, justification, userId, actorName) {
   if (demoMode) {
     return runTransaction(db, async (transaction) => {
@@ -555,6 +742,9 @@ export async function registerSaleInvoice(saleId, accessKey, invoiceNumber, user
     const snapshot = await getDoc(doc(db, 'sales', saleId));
     if (!snapshot.exists()) throw new Error('Venda não encontrada.');
     const sale = { id: snapshot.id, ...snapshot.data() };
+    if (sale.quoteExceptionallyCancelled) {
+      throw new Error('O orçamento teve um cancelamento excepcional; não é possível validar a NF.');
+    }
     if (isSaleInvoiceValidated(sale) || isSaleInvoiceCancelled(sale)) {
       throw new Error('Esta venda já possui uma NF validada ou cancelada.');
     }
@@ -650,6 +840,116 @@ export async function deleteRejectedQuote(quoteId) {
     return;
   }
   const { error } = await supabase.rpc('delete_rejected_quote', { p_quote_id: quoteId });
+  if (error) throw error;
+}
+
+export async function cancelQuoteOutOfTerm(quote, justification, userId, actorName) {
+  const cleanReason = String(justification || '').trim();
+  if (!quote?.id) throw new Error('Orçamento não encontrado.');
+  if (cleanReason.length < 10) {
+    throw new Error('Informe uma justificativa com pelo menos 10 caracteres para o cancelamento fora do prazo.');
+  }
+  if (!isQuoteExpired(quote)) {
+    throw new Error('Este orçamento ainda está dentro do prazo de validade.');
+  }
+  if (quote.outOfTermCancelled) {
+    throw new Error('Este orçamento já foi cancelado fora do prazo.');
+  }
+  if (!['approved', 'effective'].includes(quote.status)) {
+    throw new Error('Somente orçamentos aprovados ou com venda registrada podem ser cancelados fora do prazo.');
+  }
+
+  if (demoMode) {
+    const cancelledAt = serverTimestamp();
+    writeData((data) => {
+      const quoteIndex = (data.quotes || []).findIndex((item) => item.id === quote.id);
+      if (quoteIndex < 0) throw new Error('Orçamento não encontrado na demonstração.');
+      const currentQuote = data.quotes[quoteIndex];
+      data.quotes[quoteIndex] = {
+        ...currentQuote,
+        outOfTermCancelled: true,
+        outOfTermCancelReason: cleanReason,
+        outOfTermCancelledAt: cancelledAt,
+        outOfTermCancelledBy: userId,
+        outOfTermCancelledByName: actorName,
+      };
+
+      const linkedSaleIndex = (data.sales || []).findIndex(
+        (sale) => sale.id === currentQuote.saleId || sale.quoteId === currentQuote.id,
+      );
+      if (linkedSaleIndex >= 0) {
+        data.sales[linkedSaleIndex] = {
+          ...data.sales[linkedSaleIndex],
+          quoteOutOfTermCancelled: true,
+          quoteOutOfTermCancelReason: cleanReason,
+          quoteOutOfTermCancelledAt: cancelledAt,
+        };
+      }
+    });
+    return;
+  }
+
+  const { error } = await supabase.rpc('cancel_quote_out_of_term', {
+    p_quote_id: quote.id,
+    p_justification: cleanReason,
+  });
+  if (error) throw error;
+}
+
+export async function cancelQuoteExceptionally(quote, justification, userId, actorName) {
+  const cleanReason = String(justification || '').trim();
+  if (!quote?.id) throw new Error('Orçamento não encontrado.');
+  if (cleanReason.length < 10) {
+    throw new Error('Informe uma justificativa com pelo menos 10 caracteres para o cancelamento excepcional.');
+  }
+  if (!['approved', 'effective'].includes(quote.status)) {
+    throw new Error('Somente orçamentos aprovados ou com venda registrada podem ser cancelados excepcionalmente.');
+  }
+  if (quote.exceptionalCancelled || quote.outOfTermCancelled) {
+    throw new Error('Este orçamento já foi cancelado.');
+  }
+
+  if (demoMode) {
+    const cancelledAt = serverTimestamp();
+    writeData((data) => {
+      const quoteIndex = (data.quotes || []).findIndex((item) => item.id === quote.id);
+      if (quoteIndex < 0) throw new Error('Orçamento não encontrado na demonstração.');
+      const currentQuote = data.quotes[quoteIndex];
+      if (!['approved', 'effective'].includes(currentQuote.status)) {
+        throw new Error('Somente orçamentos aprovados ou com venda registrada podem ser cancelados excepcionalmente.');
+      }
+      if (currentQuote.exceptionalCancelled || currentQuote.outOfTermCancelled) {
+        throw new Error('Este orçamento já foi cancelado.');
+      }
+      data.quotes[quoteIndex] = {
+        ...currentQuote,
+        status: 'exceptionally_cancelled',
+        exceptionalCancelled: true,
+        exceptionalCancelReason: cleanReason,
+        exceptionalCancelledAt: cancelledAt,
+        exceptionalCancelledBy: userId,
+        exceptionalCancelledByName: actorName,
+      };
+
+      const linkedSaleIndex = (data.sales || []).findIndex(
+        (sale) => sale.id === currentQuote.saleId || sale.quoteId === currentQuote.id,
+      );
+      if (linkedSaleIndex >= 0) {
+        data.sales[linkedSaleIndex] = {
+          ...data.sales[linkedSaleIndex],
+          quoteExceptionallyCancelled: true,
+          quoteExceptionalCancelReason: cleanReason,
+          quoteExceptionallyCancelledAt: cancelledAt,
+        };
+      }
+    });
+    return;
+  }
+
+  const { error } = await supabase.rpc('cancel_quote_exceptionally', {
+    p_quote_id: quote.id,
+    p_justification: cleanReason,
+  });
   if (error) throw error;
 }
 
