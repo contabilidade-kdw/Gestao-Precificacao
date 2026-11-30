@@ -375,7 +375,7 @@ export function FinishedProductsCatalog({ products, materials, productCost, onRu
       <section className="composition-block">
         <header><h3>C. Mão de Obra, Frete, Depreciação e Demais Custos Diretos e Indiretos</h3><button className="secondary-button" type="button" onClick={() => setCostRows((rows) => [...rows, { nature: 'Novo custo', classification: 'indirect', description: '', basis: '', amount: '' }])}><Plus size={14} /> Adicionar item de custo</button></header>
         <div className="table-wrap composition-table"><table><thead><tr><th>Natureza do custo</th><th>Classificação</th><th>Descrição / etapa</th><th>Base de cálculo</th><th>Valor unitário</th><th>Ação</th></tr></thead><tbody>
-          {costRows.map((item, index) => <tr key={`${item.nature}-${index}`}>
+          {costRows.map((item, index) => <tr key={index}>
             <td><input aria-label="Natureza do custo" value={item.nature} onChange={(event) => updateCostRow(index, 'nature', event.currentTarget.value)} /></td>
             <td><select aria-label="Classificação do custo" value={item.classification} onChange={(event) => updateCostRow(index, 'classification', event.currentTarget.value)}><option value="direct">Custo direto</option><option value="indirect">Custo indireto</option></select></td>
             <td><input aria-label="Descrição / etapa" value={item.description} onChange={(event) => updateCostRow(index, 'description', event.currentTarget.value)} /></td>
