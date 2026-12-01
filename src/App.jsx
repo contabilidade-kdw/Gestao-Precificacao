@@ -1181,6 +1181,11 @@ function StockPage({ products, materials = [], materialMovements = [], expenses,
   const [summaryPeriod, setSummaryPeriod] = useState('month');
   const [customPeriodStart, setCustomPeriodStart] = useState(`${dateOnlyValue(new Date()).slice(0, 7)}-01`);
   const [customPeriodEnd, setCustomPeriodEnd] = useState(dateOnlyValue(new Date()));
+  const [materialFilter, setMaterialFilter] = useState('');
+  const [materialCategoryFilter, setMaterialCategoryFilter] = useState('');
+  const [materialStatusFilter, setMaterialStatusFilter] = useState('');
+  const [materialMonthFilter, setMaterialMonthFilter] = useState('');
+  const [materialMovementTypeFilter, setMaterialMovementTypeFilter] = useState('');
   const [importModal, setImportModal] = useState(false);
   const [importFile, setImportFile] = useState(null);
   const [importRows, setImportRows] = useState([]);
@@ -1335,17 +1340,52 @@ function StockPage({ products, materials = [], materialMovements = [], expenses,
           ? `${today.slice(0, 4)}-01-01`
           : summaryPeriod === 'custom' ? customPeriodStart : '';
   const summaryPeriodEnd = summaryPeriod === 'custom' ? customPeriodEnd : summaryPeriod === 'all' ? '' : today;
-  const stockSummaryMovements = allMovements.filter((item) => !item.materialMovement && (summaryPeriod === 'all'
-    || (Boolean(item.date)
-      && (!summaryPeriodStart || item.date >= summaryPeriodStart)
-      && (!summaryPeriodEnd || item.date <= summaryPeriodEnd))));
-  const entryValueTotal = stockSummaryMovements.reduce((sum, item) => sum + (Number(item.entryValue) || 0), 0);
-  const entryQuantityTotal = stockSummaryMovements.reduce((sum, item) => sum + (Number(item.entryQuantity) || 0), 0);
-  const exitValueTotal = stockSummaryMovements.reduce((sum, item) => sum + (Number(item.exitValue) || 0), 0);
-  const exitQuantityTotal = stockSummaryMovements.reduce((sum, item) => sum + (Number(item.exitQuantity) || 0), 0);
-  const currentStockQuantity = products.reduce((sum, item) => sum + (Number(item.stock) || 0), 0);
-  const currentStockValue = products.reduce(
-    (sum, item) => sum + (Number(item.stock) || 0) * productCost(item, products, expenses, activeDreReport, materials),
+  const visibleMaterials = useMemo(() => materials.filter((material) => {
+    const query = materialFilter.trim().toLocaleLowerCase('pt-BR');
+    const state = Number(material.stock) <= 0
+      ? 'empty'
+      : Number(material.stock) <= Number(material.minimumStock || 0)
+        ? 'low'
+        : 'available';
+    const movements = materialMovements.filter((item) => item.materialId === material.id);
+    const matchesMonth = !materialMonthFilter || movements.some((item) => {
+      if (!item.createdAt) return false;
+      const date = new Date(item.createdAt);
+      return !Number.isNaN(date.getTime())
+        && `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}` === materialMonthFilter;
+    });
+    const matchesMovementType = !materialMovementTypeFilter
+      || (materialMovementTypeFilter === 'import'
+        ? movements.some((item) => item.type === 'import')
+        : movements.some((item) => item.type !== 'import'));
+    return (!query || `${material.name} ${material.sku || ''}`.toLocaleLowerCase('pt-BR').includes(query))
+      && (!materialCategoryFilter || material.category === materialCategoryFilter)
+      && (!materialStatusFilter || state === materialStatusFilter)
+      && matchesMonth
+      && matchesMovementType;
+  }), [materials, materialMovements, materialFilter, materialCategoryFilter, materialStatusFilter, materialMonthFilter, materialMovementTypeFilter]);
+  const visibleMaterialIds = new Set(visibleMaterials.map((item) => item.id));
+  const stockSummaryMovements = materialMovements.filter((item) => {
+    if (!visibleMaterialIds.has(item.materialId)) return false;
+    const date = dateFilterValue(item.createdAt);
+    return (summaryPeriod === 'all'
+      || (Boolean(date) && (!summaryPeriodStart || date >= summaryPeriodStart) && (!summaryPeriodEnd || date <= summaryPeriodEnd)));
+  });
+  const entryQuantityTotal = stockSummaryMovements
+    .filter((item) => item.type === 'in')
+    .reduce((sum, item) => sum + (Number(item.quantity) || 0), 0);
+  const exitQuantityTotal = stockSummaryMovements
+    .filter((item) => item.type === 'out')
+    .reduce((sum, item) => sum + (Number(item.quantity) || 0), 0);
+  const entryValueTotal = stockSummaryMovements
+    .filter((item) => item.type === 'in')
+    .reduce((sum, item) => sum + (Number(item.quantity) || 0) * (Number(materialById.get(item.materialId)?.unitCost) || 0), 0);
+  const exitValueTotal = stockSummaryMovements
+    .filter((item) => item.type === 'out')
+    .reduce((sum, item) => sum + (Number(item.quantity) || 0) * (Number(materialById.get(item.materialId)?.unitCost) || 0), 0);
+  const currentStockQuantity = visibleMaterials.reduce((sum, item) => sum + (Number(item.stock) || 0), 0);
+  const currentStockValue = visibleMaterials.reduce(
+    (sum, item) => sum + (Number(item.stock) || 0) * (Number(item.unitCost) || 0),
     0,
   );
   const hasReportFilters = reportMovementFilter || reportCodeFilter || reportOriginFilter || reportProductFilter
@@ -1746,42 +1786,17 @@ function StockPage({ products, materials = [], materialMovements = [], expenses,
     setImportBusy(false);
     if (allSaved) closeImportModal(true);
   }
-  const renderMovementHistory = ({ onExportMaterials, onCreateMaterial }) => <section className="catalog-movement-history">
-    <div className="panel-heading catalog-movement-heading">
-      <div><h2>Histórico de movimentações</h2><p className="muted">{filteredMovements.length} de {allMovements.length} movimentações · Registros manuais não possuem valor financeiro salvo.</p></div>
-      <div className="catalog-movement-actions">
-        <button className="secondary-button" onClick={downloadImportTemplate}><Download size={15} /> Baixar modelo CSV</button>
-        <button className="secondary-button" onClick={() => reportFileInput.current?.click()}><Upload size={15} /> Importar movimentação Êxitho (XLS)</button>
-        <button className="secondary-button" onClick={onExportMaterials}><Download size={15} /> Exportar estoque</button>
-        <button className="primary-button" onClick={onCreateMaterial}><Plus size={16} /> Novo material</button>
-        {hasReportFilters && <button className="secondary-button" onClick={() => { setReportMovementFilter(''); setMovementTypeFilter(''); setReportCodeFilter(''); setReportOriginFilter(''); setReportProductFilter(''); setReportDateFrom(''); setReportDateTo(''); setMovementValueFrom(''); setMovementValueTo(''); }}>Limpar filtros</button>}
-      </div>
-    </div>
-    <div className="stock-report-filter-panel">
-      <div className="stock-report-filters">
-        <Field label="Tipo"><select value={movementTypeFilter} onChange={(event) => setMovementTypeFilter(event.currentTarget.value)}><option value="">Todos</option><option value="Manual">Manual</option><option value="Material">Material</option><option value="Cadastro">Cadastro</option><option value="Importação">Importação</option></select></Field>
-        <Field label="Movimento"><select value={reportMovementFilter} onChange={(event) => setReportMovementFilter(event.currentTarget.value)}><option value="">Todos</option><option value="in">Entrada</option><option value="out">Saída</option><option value="create">Cadastro</option><option value="import">Saldo importado</option></select></Field>
-        <Field label="Código"><input value={reportCodeFilter} onChange={(event) => setReportCodeFilter(event.currentTarget.value)} placeholder="Buscar código" /></Field>
-        <Field label="Origem / finalidade"><input value={reportOriginFilter} onChange={(event) => setReportOriginFilter(event.currentTarget.value)} placeholder="Buscar origem ou finalidade" /></Field>
-        <Field label="Produto"><input value={reportProductFilter} onChange={(event) => setReportProductFilter(event.currentTarget.value)} placeholder="Buscar descrição" /></Field>
-        <Field label="Data de"><input type="date" value={reportDateFrom} max={reportDateTo || undefined} onChange={(event) => setReportDateFrom(event.currentTarget.value)} /></Field>
-        <Field label="Data até"><input type="date" value={reportDateTo} min={reportDateFrom || undefined} onChange={(event) => setReportDateTo(event.currentTarget.value)} /></Field>
-        <Field label="Valor de (R$)"><input type="number" min="0" max={movementValueTo || undefined} step="0.01" value={movementValueFrom} onChange={(event) => setMovementValueFrom(event.currentTarget.value)} /></Field>
-        <Field label="Valor até (R$)"><input type="number" min={movementValueFrom || 0} step="0.01" value={movementValueTo} onChange={(event) => setMovementValueTo(event.currentTarget.value)} /></Field>
-      </div>
-    </div>
-  </section>;
   return <><input ref={reportFileInput} type="file" accept=".xls,.xlsx" hidden onChange={selectStockReport} />
     <section className="panel stock-summary-panel">
-      <div className="stock-summary-heading"><div><h2>Resumo do estoque</h2><p className="muted">Indicadores do estoque de produtos acabados. Movimentações de materiais aparecem no histórico abaixo; valores financeiros manuais não são registrados.</p></div>
+      <div className="stock-summary-heading"><div><h2>Resumo do estoque</h2><p className="muted">Indicadores calculados conforme os materiais e filtros exibidos na tabela abaixo.</p></div>
         <Field label="Período dos indicadores" className="stock-period-field"><select value={summaryPeriod} onChange={(event) => setSummaryPeriod(event.currentTarget.value)}><option value="today">Hoje</option><option value="7days">Últimos 7 dias</option><option value="month">Este mês</option><option value="year">Este ano</option><option value="all">Todo o período</option><option value="custom">Período específico</option></select></Field>
       </div>
       {summaryPeriod === 'custom' && <div className="stock-custom-period"><Field label="De"><input type="date" value={customPeriodStart} max={customPeriodEnd || undefined} onChange={(event) => setCustomPeriodStart(event.currentTarget.value)} /></Field><Field label="Até"><input type="date" value={customPeriodEnd} min={customPeriodStart || undefined} onChange={(event) => setCustomPeriodEnd(event.currentTarget.value)} /></Field></div>}
       <div className="metric-grid stock-summary-grid">
-        <article className="metric-card"><div className="metric-icon green"><ArrowDownToLine size={19} /></div><p>Total de entradas</p><strong>{money(entryValueTotal)}</strong><small>{stockQuantityLabel(entryQuantityTotal)} un. · {stockSummaryMovements.filter((item) => Number(item.entryQuantity) > 0).length} movimentos</small></article>
-        <article className="metric-card"><div className="metric-icon red"><ArrowUpFromLine size={19} /></div><p>Total de saídas</p><strong>{money(exitValueTotal)}</strong><small>{stockQuantityLabel(exitQuantityTotal)} un. · {stockSummaryMovements.filter((item) => Number(item.exitQuantity) > 0).length} movimentos</small></article>
-        <article className="metric-card"><div className="metric-icon blue"><Boxes size={19} /></div><p>Quantidade em estoque</p><strong>{stockQuantityLabel(currentStockQuantity)}</strong><small>Saldo operacional atual</small></article>
-        <article className="metric-card"><div className="metric-icon violet"><CircleDollarSign size={19} /></div><p>Valor total em estoque</p><strong>{money(currentStockValue)}</strong><small>Calculado pelo custo dos produtos</small></article>
+        <article className="metric-card"><div className="metric-icon green"><ArrowDownToLine size={19} /></div><p>Total de entradas</p><strong>{money(entryValueTotal)}</strong><small>{stockQuantityLabel(entryQuantityTotal)} un. · {stockSummaryMovements.filter((item) => item.type === 'in').length} movimentos</small></article>
+        <article className="metric-card"><div className="metric-icon red"><ArrowUpFromLine size={19} /></div><p>Total de saídas</p><strong>{money(exitValueTotal)}</strong><small>{stockQuantityLabel(exitQuantityTotal)} un. · {stockSummaryMovements.filter((item) => item.type === 'out').length} movimentos</small></article>
+        <article className="metric-card"><div className="metric-icon blue"><Boxes size={19} /></div><p>Quantidade em estoque</p><strong>{stockQuantityLabel(currentStockQuantity)}</strong><small>{visibleMaterials.length} materiais na tabela</small></article>
+        <article className="metric-card"><div className="metric-icon violet"><CircleDollarSign size={19} /></div><p>Valor total em estoque</p><strong>{money(currentStockValue)}</strong><small>Saldo atual × custo unitário</small></article>
       </div>
     </section>
     <MaterialsCatalog
@@ -1791,9 +1806,19 @@ function StockPage({ products, materials = [], materialMovements = [], expenses,
       onRun={onRun}
       user={user}
       profile={profile}
-      renderMovementHistory={renderMovementHistory}
+      onDownloadTemplate={downloadImportTemplate}
+      onImportMovement={() => reportFileInput.current?.click()}
+      materialFilter={materialFilter}
+      setMaterialFilter={setMaterialFilter}
+      categoryFilter={materialCategoryFilter}
+      setCategoryFilter={setMaterialCategoryFilter}
+      statusFilter={materialStatusFilter}
+      setStatusFilter={setMaterialStatusFilter}
+      monthFilter={materialMonthFilter}
+      setMonthFilter={setMaterialMonthFilter}
+      movementTypeFilter={materialMovementTypeFilter}
+      setMovementTypeFilter={setMaterialMovementTypeFilter}
     />
-    <div className="stock-cards">{filteredStockCards.map((product) => <article className="stock-card" key={product.id}><div className="stock-card-top"><div className="metric-icon blue"><Package size={18} /></div><div className="stock-card-actions"><span className={Number(product.stock) > 0 ? 'stock-status' : 'stock-status zero'}>{Number(product.stock) > 0 ? 'Disponível' : 'Sem saldo'}</span><button type="button" className="icon-button" title="Editar produto" aria-label={`Editar ${product.name}`} onClick={() => setStockProductDetail(product)}><Pencil size={15} /></button><button type="button" className="icon-button danger-text" title={Number(product.stock) > 0 ? 'Zere o estoque antes de excluir' : 'Excluir produto'} aria-label={`Excluir ${product.name}`} onClick={() => removeStockProduct(product)}><Trash2 size={15} /></button></div></div><h3>{product.name}</h3><div className="stock-quantity"><strong>{product.stock || 0}</strong><span>unidades</span></div><div className="stock-foot"><span>Custo em estoque</span><strong>{money(Number(product.stock || 0) * productCost(product, products, expenses, activeDreReport, materials))}</strong></div></article>)}</div>
     {importModal && <Modal title={importSource === 'erp' ? 'Importar relatório do ERP' : 'Importar arquivo para o estoque'} onClose={closeImportModal} closeDisabled={importBusy} className="stock-import-modal"><div className="modal-form">
       {importFile && <p className="muted">Arquivo: <strong>{importFile.name}</strong></p>}
       <div className="quote-info"><Upload size={17} /><span>{importSource === 'erp' ? 'Relatório ERP: o código vem da coluna A, o produto da B e a quantidade da coluna Quant. Est. (U:W). O total das colunas X:Z é somado; linhas com total menor ou igual a zero são ignoradas.' : 'As quantidades serão somadas ao saldo atual. Os produtos precisam estar cadastrados e serão localizados pelo SKU ou, sem SKU, pelo nome exato. Planilhas usam a primeira aba; arquivos limitados a 10 MB e processados em lotes.'}</span></div>

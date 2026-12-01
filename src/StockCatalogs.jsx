@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { addDoc, adjustMaterialStock, collection, deleteMaterial, doc, serverTimestamp, updateDoc, writeBatch } from './data.js';
 import { db } from './supabase.js';
-import { BadgeDollarSign, Download, History, Package, Pencil, Plus, RotateCcw, Trash2, X } from 'lucide-react';
+import { BadgeDollarSign, Download, History, Package, Pencil, Plus, RotateCcw, Trash2, Upload, X } from 'lucide-react';
 
 const money = (value) => new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(Number(value) || 0);
 const quantityLabel = (value) => new Intl.NumberFormat('pt-BR', { maximumFractionDigits: 4 }).format(Number(value) || 0);
@@ -24,10 +24,62 @@ function CatalogModal({ title, onClose, children, closeOnBackdrop = false, hideC
   </div>;
 }
 
-export function MaterialsCatalog({ materials, materialMovements, products, onRun, user, profile, renderMovementHistory }) {
+export function MaterialsCatalog({
+  materials,
+  materialMovements,
+  products,
+  onRun,
+  user,
+  profile,
+  onDownloadTemplate,
+  onImportMovement,
+  onExportMaterials,
+  onCreateMaterial,
+  materialFilter,
+  setMaterialFilter,
+  categoryFilter,
+  setCategoryFilter,
+  statusFilter,
+  setStatusFilter,
+  monthFilter,
+  setMonthFilter,
+  movementTypeFilter,
+  setMovementTypeFilter,
+}) {
   const [editing, setEditing] = useState(null);
   const [movement, setMovement] = useState(null);
   const [historyMaterial, setHistoryMaterial] = useState(null);
+
+  const movementMonths = [...new Set(materialMovements
+    .filter((item) => item.createdAt)
+    .map((item) => {
+      const date = new Date(item.createdAt);
+      return Number.isNaN(date.getTime()) ? '' : `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`;
+    })
+    .filter(Boolean))]
+    .sort((a, b) => b.localeCompare(a));
+
+  const visibleMaterials = materials.filter((material) => {
+    const query = materialFilter.trim().toLocaleLowerCase('pt-BR');
+    const state = stockState(material);
+    const movements = materialMovements.filter((item) => item.materialId === material.id);
+    const matchesMonth = !monthFilter || movements.some((item) => {
+      if (!item.createdAt) return false;
+      const date = new Date(item.createdAt);
+      return !Number.isNaN(date.getTime())
+        && `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}` === monthFilter;
+    });
+    const matchesMovementType = !movementTypeFilter
+      || (movementTypeFilter === 'import'
+        ? movements.some((item) => item.type === 'import')
+        : movements.some((item) => item.type !== 'import'));
+
+    return (!query || `${material.name} ${material.sku || ''}`.toLocaleLowerCase('pt-BR').includes(query))
+      && (!categoryFilter || material.category === categoryFilter)
+      && (!statusFilter || state.className === statusFilter)
+      && matchesMonth
+      && matchesMovementType;
+  });
 
   function exportMaterials() {
     const rows = [
@@ -92,12 +144,24 @@ export function MaterialsCatalog({ materials, materialMovements, products, onRun
     event.preventDefault();
     const data = new FormData(event.currentTarget);
     const quantity = Number(data.get('quantity'));
-    const type = movement.type;
     const reason = String(data.get('reason') || '').trim();
     const succeeded = await onRun(async () => {
-      await adjustMaterialStock(
-        movement.material.id, quantity, type, reason, user.uid, profile?.name || user.email,
-      );
+      if (movement.type === 'adjust') {
+        const delta = quantity - Number(movement.material.stock || 0);
+        if (delta === 0) throw new Error('O novo saldo informado é igual ao saldo atual.');
+        await adjustMaterialStock(
+          movement.material.id,
+          Math.abs(delta),
+          delta > 0 ? 'in' : 'out',
+          reason,
+          user.uid,
+          profile?.name || user.email,
+        );
+      } else {
+        await adjustMaterialStock(
+          movement.material.id, quantity, movement.type, reason, user.uid, profile?.name || user.email,
+        );
+      }
     });
     if (succeeded) setMovement(null);
   }
@@ -114,38 +178,70 @@ export function MaterialsCatalog({ materials, materialMovements, products, onRun
 
   return <>
     <section className="panel catalog-panel">
-      {renderMovementHistory?.({
-        onExportMaterials: exportMaterials,
-        onCreateMaterial: () => setEditing({}),
-      })}
-      {materials.length > 0 && <div className="horizontal-card-list">
-        {materials.map((material) => {
-          const state = stockState(material);
-          const linkedCount = products.filter((product) => product.status !== 'inactive' && (product.composition?.materials || []).some((item) => item.materialId === material.id)).length;
-          return <article className={`horizontal-card material-card ${state.className}`} key={material.id}>
-            <header className="horizontal-card-header">
-              <div className="catalog-title"><strong>{material.name}</strong><span>{material.sku || 'Sem código'}</span><em className={`category-tag ${material.category}`}>{typeLabel(material.category)}</em></div>
-              <div className="catalog-status-price"><span className={`catalog-status ${state.className}`}>{state.label}</span><strong>{money(material.unitCost)} / {material.unit}</strong></div>
-            </header>
-            <div className="catalog-metrics">
-              <div><small>Saldo atual</small><strong>{quantityLabel(material.stock)} {material.unit}</strong></div>
-              <div><small>Estoque mínimo</small><strong>{quantityLabel(material.minimumStock)} {material.unit}</strong></div>
-              <div><small>Unidade de medida</small><strong>{material.unit}</strong></div>
-              <div><small>Fornecedor principal</small><strong>{material.supplier || '—'}</strong></div>
-            </div>
-            {state.className === 'low' && <p className="catalog-alert warning"><strong>Atenção:</strong> Saldo atual abaixo do estoque mínimo configurado. Recomenda-se reposição para não impactar a produção.</p>}
-            {state.className === 'empty' && <p className="catalog-alert error"><strong>Bloqueio operacional:</strong> Material zerado no estoque. Vinculado a {linkedCount} produto(s) acabado(s) ativo(s).</p>}
-            <footer className="catalog-actions">
-              <div className="button-group">{state.className === 'empty'
-                ? <button className="primary-button" onClick={() => setMovement({ material, type: 'in' })}><Plus size={14} /> Registrar entrada</button>
-                : <><button className="secondary-button" onClick={() => setMovement({ material, type: 'in' })}><Plus size={14} /> Entrada</button><button className="secondary-button" onClick={() => setMovement({ material, type: 'out' })}>− Saída / Ajuste</button></>}
-                <button className="secondary-button" onClick={() => setHistoryMaterial(material)}><History size={14} /> Histórico</button>
-              </div>
-              <div className="button-group"><button className="secondary-button" onClick={() => setEditing({ material })}><Pencil size={14} /> Editar</button><button className="danger-button" onClick={() => removeMaterial(material)}><Trash2 size={14} /> Excluir</button></div>
-            </footer>
-          </article>;
-        })}
-      </div>}
+      {<>
+        <header className="panel-heading materials-table-heading">
+          <div><h2>Materiais em estoque</h2><p className="muted">{visibleMaterials.length} de {materials.length} material(is)</p></div>
+          <div className="materials-heading-actions">
+            <button className="secondary-button" onClick={onDownloadTemplate}><Download size={15} /> Baixar modelo CSV</button>
+            <button className="secondary-button" onClick={onImportMovement}><Upload size={15} /> Importar movimentação Êxitho (XLS)</button>
+            <button className="secondary-button" onClick={onExportMaterials || exportMaterials}><Download size={15} /> Exportar estoque</button>
+            <button className="primary-button" onClick={onCreateMaterial || (() => setEditing({}))}><Plus size={16} /> Novo material</button>
+          </div>
+        </header>
+        <div className="materials-table-filters">
+          <label className="field"><span>Material</span><input value={materialFilter} onChange={(event) => setMaterialFilter(event.currentTarget.value)} placeholder="Nome ou código" /></label>
+          <label className="field"><span>Categoria</span><select value={categoryFilter} onChange={(event) => setCategoryFilter(event.currentTarget.value)}><option value="">Todas</option>{materialTypes.map((item) => <option value={item.value} key={item.value}>{item.label}</option>)}</select></label>
+          <label className="field"><span>Status</span><select value={statusFilter} onChange={(event) => setStatusFilter(event.currentTarget.value)}><option value="">Todos</option><option value="available">Em estoque</option><option value="low">Estoque baixo</option><option value="empty">Sem estoque</option></select></label>
+          <label className="field"><span>Mês</span><select value={monthFilter} onChange={(event) => setMonthFilter(event.currentTarget.value)}><option value="">Todos</option>{movementMonths.map((month) => {
+            const [year, monthNumber] = month.split('-');
+            return <option value={month} key={month}>{new Intl.DateTimeFormat('pt-BR', { month: 'long', year: 'numeric' }).format(new Date(Number(year), Number(monthNumber) - 1, 1))}</option>;
+          })}</select></label>
+          <label className="field"><span>Tipo</span><select value={movementTypeFilter} onChange={(event) => setMovementTypeFilter(event.currentTarget.value)}><option value="">Todos</option><option value="manual">Manual</option><option value="import">Importação</option></select></label>
+        </div>
+        {visibleMaterials.length > 0 && <>
+        <div className="table-wrap materials-table-wrap">
+          <table className="materials-table">
+            <thead>
+              <tr>
+                <th>Material</th>
+                <th>Categoria</th>
+                <th>Saldo atual</th>
+                <th>Mínimo</th>
+                <th>Custo unitário</th>
+                <th>Saldo final</th>
+                <th>Status</th>
+                <th className="materials-actions-heading">Ações</th>
+              </tr>
+            </thead>
+            <tbody>
+              {visibleMaterials.map((material) => {
+                const state = stockState(material);
+                return <tr key={material.id}>
+                  <td className="material-name-cell"><strong>{material.name}</strong><span className="table-sub">{material.sku || 'Sem código'} · {material.unit}</span></td>
+                  <td><em className={`category-tag ${material.category}`}>{typeLabel(material.category)}</em></td>
+                  <td className="material-stock-cell"><strong>{quantityLabel(material.stock)} {material.unit}</strong></td>
+                  <td>{quantityLabel(material.minimumStock)} {material.unit}</td>
+                  <td><strong>{money(material.unitCost)}</strong></td>
+                  <td><strong>{money(Number(material.stock || 0) * Number(material.unitCost || 0))}</strong></td>
+                  <td><span className={`catalog-status ${state.className}`}>{state.label}</span></td>
+                  <td className="materials-actions-cell">
+                    <div className="materials-action-grid">
+                      <button className="table-action-button" title="Registrar entrada" aria-label={`Registrar entrada de ${material.name}`} onClick={() => setMovement({ material, type: 'in' })}><Plus size={14} /><span>Entrada</span></button>
+                      <button className="table-action-button" title="Registrar saída" aria-label={`Registrar saída de ${material.name}`} onClick={() => setMovement({ material, type: 'out' })}><span className="movement-minus">−</span><span>Saída</span></button>
+                      <button className="table-action-button" title="Ajustar saldo" aria-label={`Ajustar saldo de ${material.name}`} onClick={() => setMovement({ material, type: 'adjust' })}><RotateCcw size={14} /><span>Ajustar</span></button>
+                      <button className="table-action-button" title="Ver histórico" aria-label={`Ver histórico de ${material.name}`} onClick={() => setHistoryMaterial(material)}><History size={14} /><span>Histórico</span></button>
+                      <button className="table-action-button" title="Editar material" aria-label={`Editar ${material.name}`} onClick={() => setEditing({ material })}><Pencil size={14} /><span>Editar</span></button>
+                      <button className="table-action-button destructive" title="Excluir material" aria-label={`Excluir ${material.name}`} onClick={() => removeMaterial(material)}><Trash2 size={14} /><span>Excluir</span></button>
+                    </div>
+                  </td>
+                </tr>;
+              })}
+            </tbody>
+          </table>
+        </div>
+        </>}
+        {visibleMaterials.length === 0 && <div className="empty-state"><Package size={22} /><strong>{materials.length ? 'Nenhum material encontrado' : 'Nenhum material cadastrado'}</strong><span>{materials.length ? 'Altere ou limpe os filtros.' : 'Use “Novo material” para começar o cadastro.'}</span></div>}
+      </>}
     </section>
     {editing && <CatalogModal title={editing.material ? 'Editar material' : 'Novo material'} onClose={() => setEditing(null)}>
       <form className="modal-form" onSubmit={saveMaterial}>
@@ -157,11 +253,11 @@ export function MaterialsCatalog({ materials, materialMovements, products, onRun
         <div className="modal-actions"><button type="button" className="secondary-button" onClick={() => setEditing(null)}>Cancelar</button><button className="primary-button">Salvar material</button></div>
       </form>
     </CatalogModal>}
-    {movement && <CatalogModal title={movement.type === 'in' ? 'Registrar entrada' : 'Registrar saída / ajuste'} onClose={() => setMovement(null)}>
+    {movement && <CatalogModal title={movement.type === 'in' ? 'Registrar entrada' : movement.type === 'out' ? 'Registrar saída' : 'Ajustar saldo'} onClose={() => setMovement(null)}>
       <form className="modal-form" onSubmit={saveMovement}>
         <p className="muted">{movement.material.name} · saldo atual: {quantityLabel(movement.material.stock)} {movement.material.unit}</p>
-        <Field label="Quantidade"><input name="quantity" type="number" min="0.0001" step="0.0001" required autoFocus /></Field>
-        <Field label="Motivo"><input name="reason" placeholder={movement.type === 'in' ? 'Ex.: compra, reposição' : 'Ex.: consumo, perda, ajuste'} required /></Field>
+        <Field label={movement.type === 'adjust' ? 'Novo saldo' : 'Quantidade'}><input name="quantity" type="number" min="0" step="0.0001" required autoFocus defaultValue={movement.type === 'adjust' ? movement.material.stock : ''} /></Field>
+        <Field label="Motivo"><input name="reason" placeholder={movement.type === 'in' ? 'Ex.: compra, reposição' : movement.type === 'out' ? 'Ex.: consumo, perda' : 'Ex.: correção de inventário'} required /></Field>
         <div className="modal-actions"><button type="button" className="secondary-button" onClick={() => setMovement(null)}>Cancelar</button><button className="primary-button">Confirmar movimentação</button></div>
       </form>
     </CatalogModal>}
