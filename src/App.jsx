@@ -1,11 +1,11 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   createUserWithEmailAndPassword, onAuthStateChanged, signInWithEmailAndPassword,
   signOut, updateProfile,
 } from 'firebase/auth';
 import {
   addDoc, adjustProductStock, approveQuote, authenticateDemo, cancelQuoteExceptionally, cancelQuoteOutOfTerm, collection, deleteDoc, deleteRejectedQuote, deleteStockReportProduct, doc, finalizeQuoteSale, getDemoAdmin, getDoc,
-  ensureFirebaseProfile, importStockBatch, importStockReportBatch, isQuoteExpired, listChatContacts, listHistoryActors, listProfiles, listStockReportProducts, onSnapshot, query, resetDemoData,
+  ensureFirebaseProfile, importStockBatch, importStockReportBatch, isQuoteExpired, listChatContacts, listChatConversations, listChatMessages, listHistoryActors, listProfiles, listStockReportProducts, onSnapshot, query, resetDemoData,
   cancelSaleInvoice, registerSaleInvoice, rejectQuote, sendChatMessage, where, writeBatch,
   serverTimestamp, setDoc, updateDoc,
 } from './data.js';
@@ -742,6 +742,14 @@ function ChatPage({ profiles, profile, user, onRun, unreadMessages, onlineUserId
   const selectedContact = contacts.find((contact) => contact.id === selectedContactId) || null;
   const selectedContactOnline = selectedContact ? onlineUserIds.includes(selectedContact.id) : false;
   const currentConversationId = selectedContact ? chatConversationId(user.uid, selectedContact.id) : '';
+  const refreshConversations = useCallback(
+    () => listChatConversations(user.uid),
+    [user.uid],
+  );
+  const refreshMessages = useCallback(
+    (conversationId) => listChatMessages(conversationId),
+    [],
+  );
 
   useEffect(() => {
     let active = true;
@@ -759,21 +767,41 @@ function ChatPage({ profiles, profile, user, onRun, unreadMessages, onlineUserId
     return () => { active = false; };
   }, [profiles, user.uid, profile.role, profile.permissions]);
 
-  useEffect(() => onSnapshot(
-    query(collection(db, 'chatConversations'), where('participants', 'array-contains', user.uid)),
-    (snapshot) => setConversations(snapshot.docs.map((item) => ({ id: item.id, ...item.data() }))),
-    (issue) => setMessageError(userError(issue)),
-  ), [user.uid]);
-
   useEffect(() => {
-    setMessages([]);
-    if (!currentConversationId) return undefined;
-    return onSnapshot(
-      query(collection(db, 'chatMessages'), where('conversationId', '==', currentConversationId)),
-      (snapshot) => setMessages(snapshot.docs.map((item) => ({ id: item.id, ...item.data() })).sort((left, right) => timeValue(left.createdAt) - timeValue(right.createdAt))),
-      (issue) => setMessageError(userError(issue)),
-    );
-  }, [currentConversationId]);
+    let active = true;
+    let requestPending = false;
+    const refresh = async () => {
+      if (requestPending) return;
+      requestPending = true;
+      try {
+        const nextConversations = await refreshConversations();
+        if (!active) return;
+        setConversations(nextConversations);
+        if (!currentConversationId) {
+          setMessages([]);
+          setMessageError('');
+          return;
+        }
+        const nextMessages = await refreshMessages(currentConversationId);
+        if (active) {
+          setMessages(nextMessages.sort((left, right) => timeValue(left.createdAt) - timeValue(right.createdAt)));
+          setMessageError('');
+        }
+      } catch (issue) {
+        if (active) setMessageError(userError(issue));
+      } finally {
+        requestPending = false;
+      }
+    };
+
+    if (!currentConversationId) setMessages([]);
+    void refresh();
+    const intervalId = window.setInterval(() => { void refresh(); }, 3000);
+    return () => {
+      active = false;
+      window.clearInterval(intervalId);
+    };
+  }, [currentConversationId, refreshConversations, refreshMessages]);
 
   useEffect(() => {
     const unread = messages.filter((message) => message.recipientId === user.uid && !message.readAt);
@@ -808,6 +836,17 @@ function ChatPage({ profiles, profile, user, onRun, unreadMessages, onlineUserId
     });
     if (succeeded) {
       setDraft('');
+      try {
+        const [nextConversations, nextMessages] = await Promise.all([
+          refreshConversations(),
+          refreshMessages(conversationId),
+        ]);
+        setConversations(nextConversations);
+        setMessages(nextMessages.sort((left, right) => timeValue(left.createdAt) - timeValue(right.createdAt)));
+        setMessageError('');
+      } catch (issue) {
+        setMessageError(userError(issue));
+      }
     }
     setSending(false);
   }

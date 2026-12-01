@@ -447,9 +447,9 @@ function subscribeSupabase(reference, next, error) {
       table,
       ...(table === 'app_records' ? { filter: `collection_name=eq.${reference.name}` } : {}),
     }, () => { void notify(); })
-    .subscribe((status, issue) => {
+    .subscribe((status) => {
       if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
-        error?.(issue || new Error(`Não foi possível manter a sincronização em tempo real (${status}).`));
+        void realtimeSupabase.removeChannel(channel);
       }
     });
 
@@ -481,6 +481,32 @@ export async function listChatContacts() {
   const { data, error } = await supabase.rpc('list_chat_contacts');
   if (error) throw error;
   return (data || []).map((contact) => ({ id: contact.id, name: contact.name }));
+}
+
+export async function listChatConversations(userId) {
+  if (demoMode) {
+    return readData().chatConversations
+      .filter((conversation) => conversation.participants?.includes(userId));
+  }
+  const { data, error } = await supabase.from('app_records')
+    .select('id, data')
+    .eq('collection_name', 'chatConversations')
+    .contains('data->participants', [userId]);
+  if (error) throw error;
+  return (data || []).map((row) => ({ id: row.id, ...(row.data || {}) }));
+}
+
+export async function listChatMessages(conversationId) {
+  if (demoMode) {
+    return readData().chatMessages
+      .filter((message) => message.conversationId === conversationId);
+  }
+  const { data, error } = await supabase.from('app_records')
+    .select('id, data')
+    .eq('collection_name', 'chatMessages')
+    .eq('data->>conversationId', conversationId);
+  if (error) throw error;
+  return (data || []).map((row) => ({ id: row.id, ...(row.data || {}) }));
 }
 
 export async function listHistoryActors(ids) {
