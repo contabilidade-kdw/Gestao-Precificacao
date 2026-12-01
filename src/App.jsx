@@ -15,7 +15,7 @@ import {
   History, LayoutDashboard, LogOut, MessageCircle, Package, Pencil, Plus, Search, Send, ShieldCheck,
   RotateCcw, ShoppingCart, Tag, Trash2, Upload, Users, X, Monitor,
 } from 'lucide-react';
-import { db, demoMode, supabase, supabaseConfigured } from './supabase.js';
+import { db, demoMode, realtimeSupabase, supabase, supabaseConfigured } from './supabase.js';
 import { firebaseAuth, firebaseConfigured } from './firebase.js';
 import { parseErpStockFile, parseStockFile, planStockImport } from './stockImport.js';
 import { parseStockMovementReport } from './utils/stockReportParser.js';
@@ -490,13 +490,13 @@ function App() {
 
   useEffect(() => {
     const canUseChat = profile?.role === 'admin' || profile?.permissions?.includes('chat');
-    if (!user || !profile?.active || !canUseChat || !supabase || demoMode) {
+    if (!user || !profile?.active || !canUseChat || !realtimeSupabase || demoMode) {
       setOnlineUserIds([]);
       return undefined;
     }
 
     let active = true;
-    const channel = supabase.channel('app-presence', {
+    const channel = realtimeSupabase.channel('app-presence', {
       config: { presence: { key: user.uid } },
     });
     const updateOnlineUsers = () => {
@@ -528,7 +528,7 @@ function App() {
 
     return () => {
       active = false;
-      void supabase.removeChannel(channel);
+      void realtimeSupabase.removeChannel(channel);
     };
   }, [user?.uid, profile?.active, profile?.role, profile?.permissions]);
 

@@ -34,4 +34,15 @@ export const supabase = configured && !demoMode
   })
   : null;
 
+export const realtimeSupabase = configured && !demoMode
+  ? createClient(supabaseUrl, supabaseAnonKey, {
+    auth: {
+      autoRefreshToken: false,
+      detectSessionInUrl: false,
+      persistSession: false,
+    },
+    realtime: { params: { eventsPerSecond: 10 } },
+  })
+  : null;
+
 export const db = supabase;

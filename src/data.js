@@ -1,4 +1,4 @@
-import { db, demoMode, supabase } from './supabase.js';
+import { db, demoMode, realtimeSupabase, supabase } from './supabase.js';
 import {
   isInvoiceNumberProvided, isSaleInvoiceCancelled, isSaleInvoiceValidated, isValidInvoiceAccessKey,
 } from './invoiceAccessKey.js';
@@ -440,7 +440,7 @@ function subscribeSupabase(reference, next, error) {
 
   void notify();
   const table = reference.name === 'profiles' ? 'profiles' : 'app_records';
-  const channel = supabase.channel(`data:${table}:${reference.name}:${makeId()}`)
+  const channel = realtimeSupabase.channel(`data:${table}:${reference.name}:${makeId()}`)
     .on('postgres_changes', {
       event: '*',
       schema: 'public',
@@ -455,7 +455,7 @@ function subscribeSupabase(reference, next, error) {
 
   return () => {
     closed = true;
-    void supabase.removeChannel(channel);
+    void realtimeSupabase.removeChannel(channel);
   };
 }
 
