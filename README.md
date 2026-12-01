@@ -1,6 +1,6 @@
 # Atrativa — Gestão e precificação
 
-Aplicação de controle de estoque, composição e rateio de custos, simulação de orçamentos, vendas, despesas, histórico, chat e permissões por perfil. O backend usa Supabase (Auth, Postgres/RLS, Storage e Edge Functions); o modo demonstração continua disponível sem conexão externa.
+Aplicação de controle de estoque, composição e rateio de custos, simulação de orçamentos, vendas, despesas, histórico, chat e permissões por perfil. A autenticação usa Firebase Authentication; os dados, Storage e políticas RLS usam Supabase. O modo demonstração continua disponível sem conexão externa.
 
 Baixe o [guia de configuração do Supabase e WhatsApp Cloud API](./guia-conexao-supabase-whatsapp.pdf).
 
@@ -27,31 +27,38 @@ O Live Server já está configurado para servir a pasta `dist`. Após alterar o 
 
 Use `npm run build:demo` somente para testar sem conexão com o Supabase. A demonstração entra como administrador, carrega registros de exemplo e guarda as alterações no `localStorage` do navegador. Use **Restaurar dados de exemplo** para recomeçar. Os acessos locais são `admin@prisma.local` e `darlan@prisma.local`; qualquer senha com pelo menos seis caracteres é aceita. A demonstração não envia WhatsApp e seus dados não são transferidos para o sistema conectado.
 
-## Conectar um projeto Supabase
+## Conectar Firebase Authentication e Supabase
 
 ### 1. Criar e configurar o projeto
 
-1. Crie um projeto no [Supabase](https://supabase.com/dashboard) e guarde a senha do banco em local seguro.
-2. Em **Authentication → Providers**, habilite o provedor **Email**. Configure também a URL do site e os redirect URLs de desenvolvimento e produção (por exemplo, `http://localhost:5173` e `http://127.0.0.1:5500`).
-3. Copie a **Project URL** e a chave pública **anon / publishable**. Na raiz do projeto, copie `.env.example` para `.env` e preencha:
+1. Crie um projeto no [Firebase Console](https://console.firebase.google.com/), adicione um app Web e habilite **Authentication → Sign-in method → Email/Password**. Cadastre os domínios de desenvolvimento e produção em **Authentication → Settings → Authorized domains**.
+2. Crie ou use um projeto no [Supabase](https://supabase.com/dashboard). Em **Authentication → Sign In / Providers → Third-Party Auth**, configure a integração Firebase com o Project ID do Firebase. O Supabase valida o JWT do Firebase para aplicar RLS; credenciais e sessões de usuário são gerenciadas pelo Firebase.
+3. Copie a configuração do app Web Firebase e a **Project URL** e chave pública **anon / publishable** do Supabase. Na raiz do projeto, copie `.env.example` para `.env` e preencha:
 
    ```dotenv
    VITE_SUPABASE_URL=https://seu-projeto.supabase.co
    VITE_SUPABASE_ANON_KEY=sua-chave-publica
+   VITE_FIREBASE_API_KEY=
+   VITE_FIREBASE_AUTH_DOMAIN=
+   VITE_FIREBASE_PROJECT_ID=
+   VITE_FIREBASE_STORAGE_BUCKET=
+   VITE_FIREBASE_MESSAGING_SENDER_ID=
+   VITE_FIREBASE_APP_ID=
    ```
 
-4. Reinicie o servidor ou gere novamente a compilação depois de editar `.env`. Se `VITE_DEMO_MODE=true` estiver definido, remova-o ou defina-o como `false` para usar o Supabase.
+4. Reinicie o servidor ou gere novamente a compilação depois de editar `.env`. Se `VITE_DEMO_MODE=true` estiver definido, remova-o ou defina-o como `false` para usar os serviços conectados.
 
-As variáveis `VITE_*` são públicas e ficam incluídas no frontend compilado. **Nunca** use a chave `service_role` ou segredos do WhatsApp em `VITE_*`, no navegador ou no repositório.
+As variáveis `VITE_*` são públicas e ficam incluídas no frontend compilado; isso inclui a configuração pública do Firebase e a chave Supabase anon. **Nunca** use a chave `service_role`, credenciais de conta de serviço Firebase ou segredos do WhatsApp em `VITE_*`, no navegador ou no repositório.
 
 ### Publicar a versão oficial no GitHub Pages
 
 O workflow `.github/workflows/deploy.yml` publica a versão conectada ao Supabase quando há push na branch `main`. No GitHub, em **Settings → Secrets and variables → Actions**, configure:
 
+- variáveis `VITE_FIREBASE_API_KEY`, `VITE_FIREBASE_AUTH_DOMAIN`, `VITE_FIREBASE_PROJECT_ID`, `VITE_FIREBASE_STORAGE_BUCKET`, `VITE_FIREBASE_MESSAGING_SENDER_ID` e `VITE_FIREBASE_APP_ID` com a configuração pública do app Web Firebase;
 - variável `VITE_SUPABASE_URL` com a URL raiz do projeto Supabase, sem `/rest/v1/`;
 - secret `VITE_SUPABASE_ANON_KEY` com a chave pública `anon`/`publishable`. Ela será incluída no JavaScript do site, portanto nunca use aqui a chave `service_role`.
 
-Em **Settings → Pages**, selecione **GitHub Actions** como origem. No Supabase, em **Authentication → URL Configuration**, cadastre a URL publicada como **Site URL** e em **Redirect URLs**. Para este repositório, o endereço padrão é `https://contabilidade-kdw.github.io/Gestao-Precificacao/` (se estiver usando domínio personalizado, use esse domínio). O workflow força o modo oficial e interrompe a publicação se a URL ou a chave estiverem ausentes; sem configuração, o app não troca silenciosamente para demonstração.
+Em **Settings → Pages**, selecione **GitHub Actions** como origem. No Firebase, adicione o endereço publicado aos domínios autorizados. Para este repositório, o endereço padrão é `contabilidade-kdw.github.io` (se estiver usando domínio personalizado, adicione esse domínio). O workflow interrompe a publicação se alguma variável Firebase ou Supabase necessária estiver ausente; sem configuração, o app não troca silenciosamente para demonstração.
 
 Os registros da demonstração ficam no `localStorage` do navegador e **não são transferidos automaticamente** para o Supabase. Depois da publicação oficial, os novos cadastros e alterações serão gravados no Supabase, respeitando o perfil, as permissões e as políticas RLS.
 
@@ -67,7 +74,7 @@ supabase db push
 
 `supabase db push` aplica as migrações pendentes em `supabase/migrations/`. A migração inicial cria:
 
-- perfis ligados ao Supabase Auth, com cadastro pendente por padrão;
+- perfis de usuário com cadastro pendente por padrão; os IDs são Firebase UIDs em colunas `text`;
 - registros de produtos, despesas, orçamentos, vendas, estoque, DRE, auditoria e chat em Postgres;
 - políticas Row Level Security (RLS) baseadas nos perfis e telas autorizadas;
 - RPCs transacionais para movimentação/importação de estoque e efetivação de orçamento;
@@ -78,7 +85,7 @@ Depois de conectar as credenciais, rode `npm run dev` para testar o login, ou `n
 
 ### 3. Liberar o primeiro administrador
 
-O gatilho SQL cria um perfil pendente quando alguém se cadastra. Como ainda não há administrador para aprová-lo, faça o bootstrap inicial no **SQL Editor** do Supabase, substituindo o e-mail pelo da primeira conta:
+Após o primeiro cadastro, localize o Firebase UID da conta em Firebase Console → Authentication → Users. Como ainda não há administrador para aprová-lo, faça o bootstrap inicial no **SQL Editor** do Supabase, substituindo `FIREBASE_UID`:
 
 ```sql
 update public.profiles p
@@ -86,12 +93,12 @@ set role = 'admin',
     active = true,
     permissions = array['painel', 'produtos', 'estoque', 'orcamentos', 'vendas',
       'despesas', 'historico', 'chat', 'perfis']
-from auth.users u
-where p.id = u.id
-  and lower(u.email) = lower('admin@empresa.com');
+where p.id = 'FIREBASE_UID';
 ```
 
 Depois, saia e entre novamente no app. O administrador pode ativar usuários e atribuir telas em **Perfis e acessos**. Faça o bootstrap somente para a conta administrativa correta.
+
+IDs UUID antigos de perfis são convertidos para texto pela migração, mas não correspondem automaticamente aos Firebase UIDs. Antes de liberar o acesso de usuários existentes, associe cada perfil ao UID correspondente (ou migre seus privilégios) no banco.
 
 ## Importar estoque e DRE
 
@@ -120,6 +127,7 @@ O app usa duas Supabase Edge Functions:
 
 No Supabase Dashboard, abra **Edge Functions → Secrets** e configure estes nomes:
 
+- `FIREBASE_PROJECT_ID`: Project ID usado para validar os Firebase ID tokens na Edge Function;
 - `META_WHATSAPP_TOKEN`: token de acesso da Cloud API;
 - `META_PHONE_NUMBER_ID`: ID do número remetente (não é o ID da conta WhatsApp Business);
 - `META_APP_SECRET`: App Secret da aplicação Meta;
@@ -140,7 +148,7 @@ supabase functions deploy send-chat-message
 supabase functions deploy whatsapp-webhook --no-verify-jwt
 ```
 
-A função de webhook não usa JWT porque a Meta assina as requisições com `META_APP_SECRET`. A função de envio valida o JWT do usuário e confere no banco se o perfil está ativo e autorizado ao chat.
+A função de webhook não usa JWT porque a Meta assina as requisições com `META_APP_SECRET`. A função de envio valida o Firebase ID token e confere no banco se o perfil está ativo e autorizado ao chat.
 
 ### 3. Registrar e validar o webhook na Meta
 

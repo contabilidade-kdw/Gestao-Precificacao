@@ -1,4 +1,5 @@
 import { createClient } from '@supabase/supabase-js';
+import { firebaseAuth } from './firebase.js';
 
 const supabaseUrl = import.meta.env.VITE_SUPABASE_URL;
 const supabaseAnonKey = import.meta.env.VITE_SUPABASE_ANON_KEY;
@@ -20,10 +21,14 @@ export const demoMode = import.meta.env.MODE === 'demo'
   || import.meta.env.VITE_DEMO_MODE === 'true';
 export const supabase = configured && !demoMode
   ? createClient(supabaseUrl, supabaseAnonKey, {
+    accessToken: async () => {
+      const user = firebaseAuth?.currentUser;
+      return user ? user.getIdToken() : null;
+    },
     auth: {
-      autoRefreshToken: true,
-      detectSessionInUrl: true,
-      persistSession: true,
+      autoRefreshToken: false,
+      detectSessionInUrl: false,
+      persistSession: false,
     },
     realtime: { params: { eventsPerSecond: 10 } },
   })

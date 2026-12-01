@@ -1,7 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  createUserWithEmailAndPassword, onAuthStateChanged, signInWithEmailAndPassword,
+  signOut, updateProfile,
+} from 'firebase/auth';
+import {
   addDoc, adjustProductStock, approveQuote, authenticateDemo, cancelQuoteExceptionally, cancelQuoteOutOfTerm, collection, deleteDoc, deleteRejectedQuote, deleteStockReportProduct, doc, finalizeQuoteSale, getDemoAdmin, getDoc,
-  importStockBatch, importStockReportBatch, isQuoteExpired, listChatContacts, listHistoryActors, listProfiles, listStockReportProducts, onSnapshot, query, resetDemoData,
+  ensureFirebaseProfile, importStockBatch, importStockReportBatch, isQuoteExpired, listChatContacts, listHistoryActors, listProfiles, listStockReportProducts, onSnapshot, query, resetDemoData,
   cancelSaleInvoice, registerSaleInvoice, rejectQuote, sendChatMessage, where, writeBatch,
   serverTimestamp, setDoc, updateDoc,
 } from './data.js';
@@ -12,6 +16,7 @@ import {
   RotateCcw, ShoppingCart, Tag, Trash2, Upload, Users, X, Monitor,
 } from 'lucide-react';
 import { db, demoMode, supabase, supabaseConfigured } from './supabase.js';
+import { firebaseAuth, firebaseConfigured } from './firebase.js';
 import { parseErpStockFile, parseStockFile, planStockImport } from './stockImport.js';
 import { parseStockMovementReport } from './utils/stockReportParser.js';
 import { parseDreFile } from './dreImport.js';
@@ -70,8 +75,11 @@ const normalizePhone = (value) => String(value || '').replace(/\D/g, '');
 const userError = (error) => {
   const messages = {
     'auth/invalid-credential': 'E-mail ou senha inválidos.',
+    'auth/invalid-email': 'Informe um endereço de e-mail válido.',
     'auth/email-already-in-use': 'Este e-mail já possui cadastro.',
     'auth/weak-password': 'A senha deve ter pelo menos 6 caracteres.',
+    'auth/too-many-requests': 'Muitas tentativas. Aguarde um momento antes de tentar novamente.',
+    'auth/network-request-failed': 'Não foi possível conectar ao serviço de autenticação.',
     'weak_password': 'A senha deve ter pelo menos 6 caracteres.',
     'user_already_exists': 'Este e-mail já possui cadastro.',
     'email_exists': 'Este e-mail já possui cadastro.',
@@ -281,11 +289,10 @@ function AuthScreen({ onDemoLogin }) {
   const [signup, setSignup] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const [notice, setNotice] = useState('');
   async function submit(event) {
     event.preventDefault();
     const form = new FormData(event.currentTarget);
-    setBusy(true); setError(''); setNotice('');
+    setBusy(true); setError('');
     try {
       const email = String(form.get('email')).trim();
       const whatsappPhone = normalizePhone(form.get('whatsappPhone'));
@@ -295,28 +302,21 @@ function AuthScreen({ onDemoLogin }) {
         return;
       }
       if (signup) {
-        const { data, error: signupError } = await supabase.auth.signUp({
+        const credential = await createUserWithEmailAndPassword(
+          firebaseAuth,
           email,
-          password: String(form.get('password')),
-          options: {
-            data: {
-              name: String(form.get('name')).trim(),
-              whatsapp_phone: whatsappPhone,
-              whatsapp_opt_in: whatsappOptIn,
-            },
-          },
-        });
-        if (signupError) throw signupError;
-        if (!data.session) {
-          setSignup(false);
-          setNotice('Cadastro criado. Confirme o e-mail enviado para entrar; depois, um administrador ativará seu perfil.');
-        }
+          String(form.get('password')),
+        );
+        const name = String(form.get('name')).trim();
+        await updateProfile(credential.user, { displayName: name });
+        await ensureFirebaseProfile(credential.user, { name, whatsappPhone, whatsappOptIn });
       } else {
-        const { error: signinError } = await supabase.auth.signInWithPassword({
+        const credential = await signInWithEmailAndPassword(
+          firebaseAuth,
           email,
-          password: String(form.get('password')),
-        });
-        if (signinError) throw signinError;
+          String(form.get('password')),
+        );
+        await ensureFirebaseProfile(credential.user);
       }
     } catch (issue) { setError(userError(issue)); }
     finally { setBusy(false); }
@@ -324,14 +324,13 @@ function AuthScreen({ onDemoLogin }) {
   return <main className="auth-page"><div className="auth-card">
     <div className="brand-mark"><Activity size={25} /></div><p className="eyebrow">GESTÃO INTELIGENTE</p>
     <h1>{signup ? 'Crie seu acesso' : 'Bem-vindo de volta'}</h1>
-    <p className="muted">{signup ? 'Após o cadastro, confirme o e-mail se solicitado; um administrador libera seu perfil.' : 'Entre para acessar seu espaço de gestão.'}</p>
+    <p className="muted">{signup ? 'Após o cadastro, um administrador libera seu perfil.' : 'Entre para acessar seu espaço de gestão.'}</p>
     {demoMode && <div className="quote-info demo-auth-note">Modo local: use admin@prisma.local para entrar como administrador ou darlan@prisma.local para acessar como analista. A senha é apenas demonstrativa.</div>}
     <form onSubmit={submit} className="form-stack">
       {signup && <><Field label="Nome completo"><input name="name" required autoComplete="name" /></Field><Field label="WhatsApp com DDI (opcional)"><input name="whatsappPhone" type="tel" placeholder="+55 11 99999-9999" autoComplete="tel" /></Field><label className="check-label"><input name="whatsappOptIn" type="checkbox" /> Aceito receber mensagens do chat pelo WhatsApp.</label></>}
       <Field label="E-mail"><input name="email" type="email" required autoComplete="email" /></Field>
       <Field label="Senha"><input name="password" type="password" required minLength="6" autoComplete={signup ? 'new-password' : 'current-password'} /></Field>
       {error && <p className="error-text">{error}</p>}
-      {notice && <p className="success-text" role="status">{notice}</p>}
       <button className="primary-button full-button" disabled={busy}>{busy ? 'Aguarde…' : signup ? 'Criar acesso' : 'Entrar'}</button>
     </form>
     <button className="text-button" onClick={() => { setSignup(!signup); setError(''); }}>{signup ? 'Já tenho uma conta · Entrar' : 'Primeiro acesso? Criar conta'}</button>
@@ -340,9 +339,9 @@ function AuthScreen({ onDemoLogin }) {
 
 function SetupNotice() {
   return <main className="setup-page"><div className="setup-card"><div className="brand-mark"><Activity size={25} /></div>
-    <p className="eyebrow">CONFIGURAÇÃO NECESSÁRIA</p><h1>Conecte seu projeto Supabase</h1>
-    <p className="muted">Configure <code>VITE_SUPABASE_URL</code> e <code>VITE_SUPABASE_ANON_KEY</code> no ambiente de build: use <code>.env</code> no desenvolvimento ou as variáveis/secrets do GitHub Actions na publicação. Configure o banco, Authentication, Storage e as Edge Functions conforme o README.</p>
-    <div className="setup-steps"><span>1</span><p>Copie a URL e a chave anon/public das configurações do Supabase.</p><span>2</span><p>Execute a migração SQL e configure as políticas RLS e o bucket privado.</p><span>3</span><p>Crie o primeiro administrador conforme o README.</p></div>
+    <p className="eyebrow">CONFIGURAÇÃO NECESSÁRIA</p><h1>Configure Firebase e Supabase</h1>
+    <p className="muted">Configure as variáveis <code>VITE_SUPABASE_*</code> e <code>VITE_FIREBASE_*</code> no ambiente de build, usando o arquivo <code>.env</code> em desenvolvimento ou as variáveis/secrets do GitHub Actions na publicação.</p>
+    <div className="setup-steps"><span>1</span><p>Configure Firebase Authentication com o provedor de e-mail e senha e habilite a integração Firebase no Supabase.</p><span>2</span><p>Execute a migração SQL e configure as políticas RLS e o bucket privado.</p><span>3</span><p>Cadastre o primeiro administrador conforme o README.</p></div>
   </div></main>;
 }
 
@@ -382,13 +381,19 @@ function App() {
       finally { setLoading(false); }
       return undefined;
     }
-    if (!supabase) { setLoading(false); return undefined; }
+    if (!firebaseAuth || !supabase) { setLoading(false); return undefined; }
 
     let currentUid = null;
-    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
-      const currentUser = session?.user ? { ...session.user, uid: session.user.id } : null;
+    const unsubscribe = onAuthStateChanged(firebaseAuth, (firebaseUser) => {
+      const currentUser = firebaseUser ? {
+        ...firebaseUser,
+        uid: firebaseUser.uid,
+        email: firebaseUser.email,
+        displayName: firebaseUser.displayName,
+      } : null;
       if (!currentUser) {
         currentUid = null;
+        setError('');
         setUser(null);
         setProfile(null);
         setLoading(false);
@@ -401,21 +406,26 @@ function App() {
 
       // Só exibe tela de carregamento no login inicial, nunca na renovação de aba
       if (!isSameUser) {
+        setError('');
         setProfile(null);
         setLoading(true);
         queueMicrotask(async () => {
           try {
+            await ensureFirebaseProfile(currentUser);
+            if (currentUid !== currentUser.uid) return;
             const snapshot = await getDoc(doc(db, 'profiles', currentUser.uid));
-            setProfile(snapshot.exists() ? { id: snapshot.id, ...snapshot.data() } : null);
+            if (currentUid === currentUser.uid) {
+              setProfile(snapshot.exists() ? { id: snapshot.id, ...snapshot.data() } : null);
+            }
           } catch (issue) {
-            setError(userError(issue));
+            if (currentUid === currentUser.uid) setError(userError(issue));
           } finally {
-            setLoading(false);
+            if (currentUid === currentUser.uid) setLoading(false);
           }
         });
       }
     });
-    return () => subscription.unsubscribe();
+    return unsubscribe;
   }, []);
 
   useEffect(() => {
@@ -534,7 +544,7 @@ function App() {
       setProfile(null);
       return;
     }
-    await supabase.auth.signOut();
+    await signOut(firebaseAuth);
   }
   async function demoLogin(credentials) {
     const session = authenticateDemo(credentials);
@@ -543,10 +553,10 @@ function App() {
     setScreen('painel');
   }
 
-  if (!supabaseConfigured && !demoMode) return <SetupNotice />;
+  if ((!supabaseConfigured || !firebaseConfigured) && !demoMode) return <SetupNotice />;
   if (loading) return <div className="loading-screen"><div className="spinner" />Carregando seu espaço…</div>;
   if (!user) return <AuthScreen onDemoLogin={demoLogin} />;
-  if (!profile?.active) return <main className="setup-page"><div className="setup-card"><div className="brand-mark"><ShieldCheck size={25} /></div><p className="eyebrow">ACESSO PENDENTE</p><h1>Olá, {profile?.name || user.email}</h1><p className="muted">{profile ? 'Seu cadastro foi recebido. Um administrador precisa ativar seu perfil e conceder as telas permitidas.' : 'Seu usuário não possui um perfil cadastrado. Peça ao administrador para verificar seu acesso.'}</p><button className="secondary-button" onClick={logout}><LogOut size={16} /> Sair</button></div></main>;
+  if (!profile?.active) return <main className="setup-page"><div className="setup-card"><div className="brand-mark"><ShieldCheck size={25} /></div><p className="eyebrow">ACESSO PENDENTE</p><h1>Olá, {profile?.name || user.email}</h1><p className="muted">{profile ? 'Seu cadastro foi recebido. Um administrador precisa ativar seu perfil e conceder as telas permitidas.' : 'Seu usuário não possui um perfil cadastrado. Peça ao administrador para verificar seu acesso.'}</p>{error && <p className="error-text" role="alert">{error}</p>}<button className="secondary-button" onClick={logout}><LogOut size={16} /> Sair</button></div></main>;
 
   const currentScreen = screens.find((item) => item.id === screen);
   async function run(action, onFailure, auditEvent) {

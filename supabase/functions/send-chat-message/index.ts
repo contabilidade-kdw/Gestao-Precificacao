@@ -1,4 +1,5 @@
 import { createClient } from 'npm:@supabase/supabase-js@2';
+import { createRemoteJWKSet, jwtVerify } from 'npm:jose@5.9.6';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -50,19 +51,27 @@ Deno.serve(async (request) => {
   if (!accessToken) return jsonResponse({ error: 'Faça login para enviar mensagens.' }, 401);
 
   const supabaseUrl = Deno.env.get('SUPABASE_URL');
-  const anonKey = Deno.env.get('SUPABASE_ANON_KEY');
   const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY');
-  if (!supabaseUrl || !anonKey || !serviceRoleKey) {
-    console.error('Supabase Edge Function environment is incomplete.');
+  const firebaseProjectId = Deno.env.get('FIREBASE_PROJECT_ID');
+  if (!supabaseUrl || !serviceRoleKey || !firebaseProjectId) {
+    console.error('Supabase or Firebase Edge Function environment is incomplete.');
     return jsonResponse({ error: 'A integração do chat não está configurada.' }, 500);
   }
 
-  const userClient = createClient(supabaseUrl, anonKey, {
-    auth: { persistSession: false, autoRefreshToken: false },
-    global: { headers: { Authorization: `Bearer ${accessToken}` } },
-  });
-  const { data: authData, error: authError } = await userClient.auth.getUser(accessToken);
-  if (authError || !authData.user) return jsonResponse({ error: 'Sessão inválida ou expirada.' }, 401);
+  let senderId: string;
+  try {
+    const firebaseKeys = createRemoteJWKSet(new URL(
+      'https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com',
+    ));
+    const { payload } = await jwtVerify(accessToken, firebaseKeys, {
+      audience: firebaseProjectId,
+      issuer: `https://securetoken.google.com/${firebaseProjectId}`,
+    });
+    if (typeof payload.sub !== 'string' || !payload.sub) throw new Error('Missing Firebase subject.');
+    senderId = payload.sub;
+  } catch {
+    return jsonResponse({ error: 'Sessão inválida ou expirada.' }, 401);
+  }
 
   const admin = createClient(supabaseUrl, serviceRoleKey, {
     auth: { persistSession: false, autoRefreshToken: false },
@@ -77,12 +86,11 @@ Deno.serve(async (request) => {
     }
     const body = asRecord(bodyValue);
     if (!body) return jsonResponse({ error: 'O corpo da mensagem deve ser um objeto JSON.' }, 400);
-    const senderId = authData.user.id;
     const recipientId = String(body.recipientId || '');
     const text = String(body.text || '').trim();
     messageId = String(body.messageId || '');
 
-    if (!recipientId || recipientId === senderId || !/^[0-9a-f-]{36}$/i.test(recipientId)) {
+    if (!recipientId || recipientId === senderId || recipientId.length > 128) {
       return jsonResponse({ error: 'Selecione outro usuário como destinatário.' }, 400);
     }
     if (!text || text.length > 2000) {

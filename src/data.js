@@ -182,7 +182,7 @@ export async function addDoc(reference, value) {
     writeData((data) => data[reference.name].push({ ...value, id: document.id }));
     return document;
   }
-  if (reference.name === 'profiles') throw new Error('Perfis são criados automaticamente pelo cadastro do Supabase Auth.');
+  if (reference.name === 'profiles') throw new Error('Perfis são provisionados pelo cadastro Firebase Authentication.');
   const { error } = await supabase.from('app_records').insert({
     id: document.id,
     collection_name: reference.name,
@@ -254,7 +254,7 @@ export async function setDoc(reference, value) {
     });
     return;
   }
-  if (document.name === 'profiles') throw new Error('Perfis são provisionados pelo gatilho do Supabase Auth.');
+  if (document.name === 'profiles') throw new Error('Perfis são provisionados pelo cadastro Firebase Authentication.');
   const { error } = await supabase.from('app_records').upsert({
     id: document.id,
     collection_name: document.name,
@@ -464,6 +464,16 @@ export async function listProfiles() {
   const { data, error } = await supabase.rpc('list_profiles');
   if (error) throw error;
   return (data || []).map(profileFromRow);
+}
+
+export async function ensureFirebaseProfile(user, { name, whatsappPhone, whatsappOptIn } = {}) {
+  if (!user?.uid) throw new Error('Não foi possível identificar o usuário autenticado.');
+  const { error } = await supabase.rpc('ensure_profile', {
+    p_name: name ?? user.displayName ?? '',
+    p_whatsapp_phone: whatsappPhone ?? '',
+    p_whatsapp_opt_in: whatsappOptIn ?? false,
+  });
+  if (error) throw error;
 }
 
 export async function listChatContacts() {
