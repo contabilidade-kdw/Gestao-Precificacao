@@ -491,7 +491,7 @@ export async function listChatConversations(userId) {
   const { data, error } = await supabase.from('app_records')
     .select('id, data')
     .eq('collection_name', 'chatConversations')
-    .contains('data->participants', [userId]);
+    .contains('data->participants', JSON.stringify([userId]));
   if (error) throw error;
   return (data || []).map((row) => ({ id: row.id, ...(row.data || {}) }));
 }
