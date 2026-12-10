@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { addDoc, adjustMaterialStock, collection, deleteMaterial, doc, serverTimestamp, updateDoc, writeBatch } from './data.js';
+import { addDoc, adjustMaterialStock, collection, deleteMaterial, doc, serverTimestamp, updateDoc, updateMaterial, writeBatch } from './data.js';
 import { db } from './supabase.js';
 import { BadgeDollarSign, Download, History, Package, Pencil, Plus, RotateCcw, Trash2, Upload, X } from 'lucide-react';
 
@@ -102,34 +102,34 @@ export function MaterialsCatalog({
       name: String(data.get('name') || '').trim(),
       sku: String(data.get('sku') || '').trim(),
       category: String(data.get('category')),
-      stock: editing?.material ? Number(editing.material.stock) : Number(data.get('stock')),
       minimumStock: Number(data.get('minimumStock')),
       unit: String(data.get('unit') || '').trim(),
       supplier: String(data.get('supplier') || '').trim(),
       unitCost: Number(data.get('unitCost')),
       active: true,
     };
+    const stock = Number(data.get('stock'));
     const succeeded = await onRun(async () => {
       if (editing?.material) {
         const costChanged = Number(editing.material.unitCost) !== details.unitCost;
-        await updateDoc(doc(db, 'materials', editing.material.id), {
+        await updateMaterial(editing.material.id, {
           ...details,
           costUpdatedAt: costChanged ? serverTimestamp() : editing.material.costUpdatedAt,
-        });
+        }, stock, user.uid, profile?.name || user.email);
       } else {
         const batch = writeBatch(db);
         const materialRef = doc(collection(db, 'materials'));
-        batch.set(materialRef, { ...details, createdAt: serverTimestamp() });
+        batch.set(materialRef, { ...details, stock, createdAt: serverTimestamp() });
         const registrationRef = doc(collection(db, 'materialMovements'));
         batch.set(registrationRef, {
           materialId: materialRef.id, materialName: details.name, type: 'create', quantity: 0,
           reason: 'Cadastro manual', createdAt: serverTimestamp(), createdBy: user.uid,
           createdByName: profile?.name || user.email,
         });
-        if (details.stock > 0) {
+        if (stock > 0) {
           const movementRef = doc(collection(db, 'materialMovements'));
           batch.set(movementRef, {
-            materialId: materialRef.id, materialName: details.name, type: 'in', quantity: details.stock,
+            materialId: materialRef.id, materialName: details.name, type: 'in', quantity: stock,
             reason: 'Estoque inicial', createdAt: serverTimestamp(), createdBy: user.uid,
             createdByName: profile?.name || user.email,
           });
@@ -247,7 +247,8 @@ export function MaterialsCatalog({
       <form className="modal-form" onSubmit={saveMaterial}>
         <Field label="Nome do material"><input name="name" required defaultValue={editing.material?.name || ''} /></Field>
         <div className="field-grid"><Field label="SKU / Código"><input name="sku" defaultValue={editing.material?.sku || ''} /></Field><Field label="Categoria"><select name="category" defaultValue={editing.material?.category || 'raw'}>{materialTypes.map((item) => <option value={item.value} key={item.value}>{item.label}</option>)}</select></Field></div>
-        <div className="field-grid"><Field label="Saldo atual"><input name="stock" type="number" min="0" step="0.0001" required readOnly={Boolean(editing.material)} defaultValue={editing.material?.stock ?? 0} /></Field><Field label="Estoque mínimo"><input name="minimumStock" type="number" min="0" step="0.0001" required defaultValue={editing.material?.minimumStock ?? 0} /></Field></div>
+        <div className="field-grid"><Field label="Saldo atual"><input name="stock" type="number" min="0" step="0.0001" required defaultValue={editing.material?.stock ?? 0} /></Field><Field label="Estoque mínimo"><input name="minimumStock" type="number" min="0" step="0.0001" required defaultValue={editing.material?.minimumStock ?? 0} /></Field></div>
+        {editing.material && <p className="muted material-stock-edit-note">Alterações no saldo serão registradas no histórico de movimentações.</p>}
         <div className="field-grid"><Field label="Unidade de medida"><input name="unit" placeholder="un, kg, m², L..." required defaultValue={editing.material?.unit || ''} /></Field><Field label="Custo unitário (R$)"><input name="unitCost" type="number" min="0" step="0.0001" required defaultValue={editing.material?.unitCost ?? ''} /></Field></div>
         <Field label="Fornecedor principal"><input name="supplier" defaultValue={editing.material?.supplier || ''} /></Field>
         <div className="modal-actions"><button type="button" className="secondary-button" onClick={() => setEditing(null)}>Cancelar</button><button className="primary-button">Salvar material</button></div>

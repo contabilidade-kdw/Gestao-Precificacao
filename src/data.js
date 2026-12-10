@@ -226,6 +226,42 @@ export async function adjustMaterialStock(materialId, quantity, type, reason, ac
   if (error) throw error;
 }
 
+export async function updateMaterial(materialId, details, stock, actorId, actorName) {
+  if (!Number.isFinite(stock) || stock < 0) throw new Error('Saldo de material inválido.');
+  if (demoMode) {
+    writeData((data) => {
+      const material = data.materials.find((item) => item.id === materialId);
+      if (!material) throw new Error('Material não encontrado.');
+      const sku = String(details.sku || '').trim();
+      if (sku && data.materials.some((item) => item.id !== materialId && String(item.sku || '').trim() === sku)) {
+        throw new Error(`O código ${sku} já está associado a outro material.`);
+      }
+      const previousStock = Number(material.stock) || 0;
+      Object.assign(material, details, { sku, stock, updatedAt: timestamp() });
+      if (stock !== previousStock) {
+        data.materialMovements.push({
+          id: makeId(),
+          materialId,
+          materialName: material.name,
+          type: stock > previousStock ? 'in' : 'out',
+          quantity: Math.abs(stock - previousStock),
+          reason: 'Ajuste manual de saldo pelo cadastro do material',
+          createdAt: timestamp(),
+          createdBy: actorId,
+          createdByName: actorName || 'Usuário',
+        });
+      }
+    });
+    return;
+  }
+  const { error } = await supabase.rpc('update_material', {
+    target_material_id: materialId,
+    material_patch: details,
+    new_stock: stock,
+  });
+  if (error) throw error;
+}
+
 export async function deleteMaterial(materialId) {
   if (demoMode) {
     writeData((data) => {

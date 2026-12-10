@@ -1030,10 +1030,10 @@ function DreExpensesPage({ dreReports, activeDreReport, activeDreReportId, onRun
   </>;
 }
 
-function SalesTable({ sales, empty = 'Nenhum registro.' }) {
+function SalesTable({ sales, empty = 'Nenhum registro.', onChat, canChatShare = false }) {
   if (!sales.length) return <div className="empty-state"><ShoppingCart size={26} /><p>{empty}</p></div>;
-  return <div className="table-wrap"><table><thead><tr><th>Produto</th><th>Cliente</th><th>Data</th><th>Qtd.</th><th>Valor unitário</th><th>Total</th><th>Observação</th></tr></thead><tbody>
-    {sales.map((sale) => <tr key={sale.id}><td><strong>{sale.productName}</strong></td><td>{sale.customer || '—'}</td><td>{dateLabel(sale.createdAt || sale.soldAt)}</td><td>{sale.quantity}</td><td>{money(sale.unitPrice)}</td><td><strong>{money(sale.total)}</strong></td><td>{Number(sale.unitPrice) < Number(sale.unitCost) ? <span className="below-tag" title={sale.justification}>Abaixo do custo · {sale.justification}</span> : <span className="regular-tag">Dentro do custo</span>}</td></tr>)}
+  return <div className="table-wrap"><table><thead><tr><th>Produto</th><th>Cliente</th><th>Data</th><th>Qtd.</th><th>Valor unitário</th><th>Total</th><th>Observação</th>{canChatShare && <th>Ações</th>}</tr></thead><tbody>
+    {sales.map((sale) => <tr key={sale.id}><td><strong>{sale.productName}</strong></td><td>{sale.customer || '—'}</td><td>{dateLabel(sale.createdAt || sale.soldAt)}</td><td>{sale.quantity}</td><td>{money(sale.unitPrice)}</td><td><strong>{money(sale.total)}</strong></td><td>{Number(sale.unitPrice) < Number(sale.unitCost) ? <span className="below-tag" title={sale.justification}>Abaixo do custo · {sale.justification}</span> : <span className="regular-tag">Dentro do custo</span>}</td>{canChatShare && <td><button type="button" className="secondary-button sales-chat-button" onClick={() => onChat(sale)}><MessageCircle size={14} /> Chat</button></td>}</tr>)}
   </tbody></table></div>;
 }
 
@@ -2463,9 +2463,295 @@ function QuotesPage({ products, materials = [], expenses, quotes, profiles, onRu
 }
 
 
-function SalesPage({ sales }) {
-  const total = sales.reduce((sum, sale) => sum + (Number(sale.total) || 0), 0);
-  return <><div className="sales-summary"><div className="metric-icon green"><BadgeDollarSign size={20} /></div><div><span>Faturamento registrado</span><strong>{money(total)}</strong></div><div className="summary-divider" /><div><span>Vendas concluídas</span><strong>{sales.length}</strong></div></div><section className="panel table-panel"><div className="panel-heading"><div><h2>Histórico de vendas</h2><p className="muted">Somente vendas efetivamente concluídas a partir dos orçamentos.</p></div></div><SalesTable sales={sales.slice().sort((a, b) => timeValue(b.createdAt) - timeValue(a.createdAt))} empty="As vendas serão exibidas após efetivar um orçamento." /></section></>;
+function SalesPage({ sales, quotes = [], profiles = [], onRun, user, profile }) {
+  const [period, setPeriod] = useState('month');
+  const today = dateOnlyValue(new Date());
+  const [customStart, setCustomStart] = useState(`${today.slice(0, 7)}-01`);
+  const [customEnd, setCustomEnd] = useState(today);
+  const [customerFilter, setCustomerFilter] = useState('');
+  const [statusFilter, setStatusFilter] = useState('');
+  const [shareSale, setShareSale] = useState(null);
+  const [shareContacts, setShareContacts] = useState([]);
+  const [shareRecipientId, setShareRecipientId] = useState('');
+  const [shareText, setShareText] = useState('');
+  const [shareError, setShareError] = useState('');
+  const [contactsLoading, setContactsLoading] = useState(false);
+  const [sharing, setSharing] = useState(false);
+
+  const periodRange = useMemo(() => {
+    const now = new Date();
+    if (period === 'today') return [today, today];
+    if (period === '7days') {
+      const from = new Date(now);
+      from.setDate(from.getDate() - 6);
+      return [dateOnlyValue(from), today];
+    }
+    if (period === 'month') return [`${today.slice(0, 7)}-01`, today];
+    if (period === 'year') return [`${today.slice(0, 4)}-01-01`, today];
+    if (period === 'custom') return [customStart, customEnd];
+    return ['', ''];
+  }, [period, today, customStart, customEnd]);
+  const [periodStart, periodEnd] = periodRange;
+  const isCancelledSale = (sale) => isSaleInvoiceCancelled(sale)
+    || Boolean(sale.quoteOutOfTermCancelled || sale.quoteExceptionallyCancelled
+      || (quotes || []).some((quote) => quote.saleId === sale.id && (quote.outOfTermCancelled || quote.exceptionalCancelled))
+      || (quotes || []).some((quote) => quote.id === sale.quoteId && (quote.outOfTermCancelled || quote.exceptionalCancelled)));
+
+  const filteredSales = sales.filter((sale) => {
+    const saleDate = dateFilterValue(sale.createdAt || sale.soldAt);
+    const dateMatches = (!periodStart || (saleDate && saleDate >= periodStart))
+      && (!periodEnd || (saleDate && saleDate <= periodEnd));
+    const customerMatches = String(sale.customer || '').toLocaleLowerCase('pt-BR').includes(customerFilter.trim().toLocaleLowerCase('pt-BR'));
+    const belowCost = Number(sale.unitPrice) < Number(sale.unitCost);
+    const cancelled = isCancelledSale(sale);
+    const statusMatches = !statusFilter
+      || (statusFilter === 'cancelled' && cancelled)
+      || (statusFilter === 'below-cost' && belowCost)
+      || (statusFilter === 'completed' && !cancelled);
+    return dateMatches && customerMatches && statusMatches;
+  }).slice().sort((a, b) => timeValue(b.createdAt) - timeValue(a.createdAt));
+
+  const total = filteredSales.reduce((sum, sale) => sum + (Number(sale.total) || 0), 0);
+  const cancelledCount = filteredSales.filter(isCancelledSale).length;
+  const belowCostCount = filteredSales.filter((sale) => Number(sale.unitPrice) < Number(sale.unitCost)).length;
+  const salesSummary = [
+    { title: 'Faturamento registrado', value: money(total), icon: BadgeDollarSign, tone: 'green' },
+    { title: 'Vendas concluídas', value: filteredSales.length - cancelledCount, icon: Check, tone: 'green' },
+    { title: 'Vendas realizadas', value: filteredSales.length, icon: ShoppingCart, tone: 'blue' },
+    { title: 'Vendas canceladas', value: cancelledCount, icon: Ban, tone: 'red' },
+    { title: 'Abaixo do preço de custo', value: belowCostCount, icon: CircleDollarSign, tone: 'amber' },
+  ];
+
+  const saleSummaryText = (sale) => [
+    `Venda: ${sale.productName || 'Produto'}`,
+    `Cliente: ${sale.customer || '—'}`,
+    `Data: ${dateLabel(sale.createdAt || sale.soldAt)}`,
+    `Quantidade: ${sale.quantity || 0}`,
+    `Valor unitário: ${money(sale.unitPrice)}`,
+    `Total: ${money(sale.total)}`,
+  ].join('\n');
+
+  async function openShareSale(sale) {
+    setShareSale(sale);
+    setShareRecipientId('');
+    setShareText(saleSummaryText(sale));
+    setShareError('');
+    setContactsLoading(true);
+    try {
+      const recipients = demoMode
+        ? (profiles || []).filter((person) => person.id !== user.uid && canChat(person))
+          .map((person) => ({ id: person.id, name: person.name || person.email }))
+        : await listChatContacts();
+      setShareContacts(recipients);
+      if (!recipients.length) setShareError('Não há membros ativos autorizados ao chat para receber esta venda.');
+    } catch (issue) {
+      setShareError(userError(issue));
+    } finally {
+      setContactsLoading(false);
+    }
+  }
+
+  async function shareSaleByChat(event) {
+    event.preventDefault();
+    const text = shareText.trim();
+    if (!shareSale || !shareRecipientId || !text || sharing) return;
+    setSharing(true);
+    const succeeded = await onRun(() => sendChatMessage({
+      senderId: user.uid,
+      senderName: profile?.name || user.email,
+      recipientId: shareRecipientId,
+      text,
+      messageId: doc(collection(db, 'chatMessages')).id,
+    }), undefined, {
+      action: 'share',
+      entity: 'sale',
+      entityId: shareSale.id,
+      sourceScreen: 'vendas',
+      summary: `Compartilhou a venda de ${shareSale.customer} com um membro da equipe pelo chat.`,
+    });
+    if (succeeded) setShareSale(null);
+    setSharing(false);
+  }
+
+  async function exportSales(format) {
+    const rows = filteredSales.map((sale) => ({
+      Produto: sale.productName || '',
+      Cliente: sale.customer || '',
+      Data: dateLabel(sale.createdAt || sale.soldAt),
+      Quantidade: sale.quantity || 0,
+      'Valor unitário': Number(sale.unitPrice) || 0,
+      Total: Number(sale.total) || 0,
+      Observação: Number(sale.unitPrice) < Number(sale.unitCost) ? `Abaixo do custo · ${sale.justification || ''}` : 'Dentro do custo',
+      Status: isCancelledSale(sale) ? 'Cancelada' : 'Concluída',
+    }));
+    await onRun(async () => {
+      if (format === 'pdf') {
+        const { jsPDF } = await import('jspdf');
+        const pdf = new jsPDF({ unit: 'mm', format: 'a4', orientation: 'landscape' });
+        pdf.setProperties({ title: 'Relatório de vendas', author: 'Atrativa' });
+        const pageWidth = pdf.internal.pageSize.getWidth();
+        const pageHeight = pdf.internal.pageSize.getHeight();
+        const margin = 14;
+        const contentWidth = pageWidth - margin * 2;
+        const navy = [28, 52, 89];
+        const green = [58, 156, 116];
+        const blue = [69, 111, 206];
+        const red = [192, 112, 89];
+        const amber = [216, 146, 48];
+        const text = [52, 64, 84];
+        const muted = [139, 148, 163];
+        const border = [230, 234, 240];
+
+        const drawHeader = () => {
+          pdf.setFillColor(...navy);
+          pdf.rect(0, 0, pageWidth, 34, 'F');
+          pdf.setTextColor(255, 255, 255);
+          pdf.setFont('helvetica', 'bold');
+          pdf.setFontSize(20);
+          pdf.text('ATRATIVA', margin, 17);
+          pdf.setFontSize(11);
+          pdf.text('RELATÓRIO DE VENDAS', pageWidth - margin, 15, { align: 'right' });
+          pdf.setFont('helvetica', 'normal');
+          pdf.setFontSize(8);
+          pdf.text(`Período: ${periodStart ? dateOnlyLabel(periodStart) : 'Todo o período'} a ${periodEnd ? dateOnlyLabel(periodEnd) : 'Hoje'}`, pageWidth - margin, 23, { align: 'right' });
+          pdf.setTextColor(...text);
+        };
+        const drawFooter = (pageNumber) => {
+          pdf.setDrawColor(...border);
+          pdf.line(margin, pageHeight - 12, pageWidth - margin, pageHeight - 12);
+          pdf.setFont('helvetica', 'normal');
+          pdf.setFontSize(8);
+          pdf.setTextColor(...muted);
+          pdf.text('Atrativa · Gestão e Precificação', margin, pageHeight - 7);
+          pdf.text(`Página ${pageNumber}`, pageWidth - margin, pageHeight - 7, { align: 'right' });
+        };
+
+        drawHeader();
+        const summaryCards = [
+          ['Faturamento', money(total), green],
+          ['Concluídas', String(filteredSales.length - cancelledCount), blue],
+          ['Realizadas', String(filteredSales.length), navy],
+          ['Canceladas', String(cancelledCount), red],
+          ['Abaixo do custo', String(belowCostCount), amber],
+        ];
+        const cardGap = 4;
+        const cardWidth = (contentWidth - cardGap * (summaryCards.length - 1)) / summaryCards.length;
+        summaryCards.forEach(([label, value, color], index) => {
+          const x = margin + index * (cardWidth + cardGap);
+          pdf.setFillColor(249, 250, 252);
+          pdf.setDrawColor(...border);
+          pdf.roundedRect(x, 41, cardWidth, 24, 2.5, 2.5, 'FD');
+          pdf.setFillColor(...color);
+          pdf.roundedRect(x, 41, 3, 24, 1.5, 1.5, 'F');
+          pdf.setFont('helvetica', 'normal');
+          pdf.setFontSize(8);
+          pdf.setTextColor(...muted);
+          pdf.text(String(label), x + 7, 49);
+          pdf.setFont('helvetica', 'bold');
+          pdf.setFontSize(12);
+          pdf.setTextColor(...text);
+          pdf.text(String(value), x + 7, 58);
+        });
+
+        const columns = [
+          { label: 'Produto', width: 56, align: 'left' },
+          { label: 'Cliente', width: 50, align: 'left' },
+          { label: 'Data', width: 24, align: 'center' },
+          { label: 'Qtd.', width: 16, align: 'center' },
+          { label: 'Valor unitário', width: 34, align: 'right' },
+          { label: 'Total', width: 34, align: 'right' },
+          { label: 'Status', width: 32, align: 'center' },
+          { label: 'Observação', width: 46, align: 'left' },
+        ];
+        let y = 73;
+        let pageNumber = 1;
+        const drawTableHeader = () => {
+          pdf.setFillColor(...navy);
+          pdf.roundedRect(margin, y, contentWidth, 10, 1.5, 1.5, 'F');
+          pdf.setTextColor(255, 255, 255);
+          pdf.setFont('helvetica', 'bold');
+          pdf.setFontSize(8);
+          let x = margin;
+          columns.forEach((column) => {
+            const textX = column.align === 'right' ? x + column.width - 3
+              : column.align === 'center' ? x + column.width / 2
+                : x + 3;
+            pdf.text(column.label, textX, y + 6.5, { align: column.align });
+            x += column.width;
+          });
+          y += 10;
+        };
+        drawTableHeader();
+
+        rows.forEach((row, index) => {
+          if (y > pageHeight - 18) {
+            drawFooter(pageNumber);
+            pdf.addPage();
+            pageNumber += 1;
+            drawHeader();
+            y = 42;
+            drawTableHeader();
+          }
+          const rowHeight = 13;
+          pdf.setFillColor(index % 2 === 0 ? 255 : 248, index % 2 === 0 ? 255 : 250, index % 2 === 0 ? 255 : 252);
+          pdf.rect(margin, y, contentWidth, rowHeight, 'F');
+          pdf.setDrawColor(...border);
+          pdf.line(margin, y + rowHeight, margin + contentWidth, y + rowHeight);
+          pdf.setTextColor(...text);
+          pdf.setFont('helvetica', 'normal');
+          pdf.setFontSize(7.5);
+          const values = [
+            row.Produto,
+            row.Cliente,
+            row.Data,
+            String(row.Quantidade),
+            money(row['Valor unitário']),
+            money(row.Total),
+            row.Status,
+            row.Observação,
+          ];
+          let x = margin;
+          values.forEach((value, columnIndex) => {
+            const column = columns[columnIndex];
+            const textX = column.align === 'right' ? x + column.width - 3
+              : column.align === 'center' ? x + column.width / 2
+                : x + 3;
+            const line = pdf.splitTextToSize(String(value || '—'), column.width - 6);
+            pdf.text(line.slice(0, 2), textX, y + 5.5, { align: column.align });
+            x += column.width;
+          });
+          y += rowHeight;
+        });
+        drawFooter(pageNumber);
+        pdf.save('relatorio-vendas.pdf');
+      } else {
+        const XLSX = await import('@e965/xlsx');
+        const worksheet = XLSX.utils.json_to_sheet(rows);
+        const workbook = XLSX.utils.book_new();
+        XLSX.utils.book_append_sheet(workbook, worksheet, 'Vendas');
+        XLSX.writeFile(workbook, 'relatorio-vendas.xls', { bookType: 'xls', type: 'binary' });
+      }
+    });
+  }
+
+  return <>
+    <section className="panel sales-period-panel">
+      <div className="sales-period-heading"><div><h2>Indicadores de vendas</h2><p className="muted">O período selecionado aplica-se ao painel e ao histórico.</p></div><Field label="Período" className="sales-period-field"><select value={period} onChange={(event) => setPeriod(event.currentTarget.value)}><option value="today">Hoje</option><option value="7days">Últimos 7 dias</option><option value="month">Este mês</option><option value="year">Este ano</option><option value="all">Todo o período</option><option value="custom">Período específico</option></select></Field></div>
+      {period === 'custom' && <div className="sales-custom-period"><Field label="De"><input type="date" value={customStart} max={customEnd || undefined} onChange={(event) => setCustomStart(event.currentTarget.value)} /></Field><Field label="Até"><input type="date" value={customEnd} min={customStart || undefined} onChange={(event) => setCustomEnd(event.currentTarget.value)} /></Field></div>}
+      <div className="sales-summary-grid">{salesSummary.map(({ title, value, icon: Icon, tone }) => <article className={`sales-summary-card ${tone}`} key={title}><div className="metric-icon"><Icon size={17} /></div><p>{title}</p><strong>{value}</strong></article>)}</div>
+    </section>
+    <section className="panel table-panel">
+      <div className="panel-heading sales-table-heading"><div><h2>Histórico de vendas</h2><p className="muted">Somente vendas efetivamente concluídas a partir dos orçamentos.</p></div><div className="sales-export-actions"><button type="button" className="secondary-button" onClick={() => exportSales('pdf')}><Download size={14} /> Exportar PDF</button><button type="button" className="secondary-button" onClick={() => exportSales('xls')}><Download size={14} /> Exportar XLS</button></div></div>
+      <div className="sales-table-filters"><Field label="Cliente"><input type="search" value={customerFilter} onChange={(event) => setCustomerFilter(event.currentTarget.value)} placeholder="Buscar cliente" /></Field><Field label="Status"><select value={statusFilter} onChange={(event) => setStatusFilter(event.currentTarget.value)}><option value="">Todas as vendas</option><option value="completed">Concluídas</option><option value="cancelled">Canceladas</option><option value="below-cost">Abaixo do custo</option></select></Field></div>
+      <SalesTable sales={filteredSales} empty="Nenhuma venda corresponde aos filtros selecionados." onChat={openShareSale} canChatShare={canChat(profile)} />
+    </section>
+    {shareSale && <Modal title="Compartilhar venda pelo chat" onClose={() => !sharing && setShareSale(null)} closeDisabled={sharing}><form className="modal-form" onSubmit={shareSaleByChat}>
+      {shareError && <p className="error-text" role="alert">{shareError}</p>}
+      <Field label="Membro da equipe"><select required value={shareRecipientId} onChange={(event) => setShareRecipientId(event.currentTarget.value)} disabled={contactsLoading || !shareContacts.length}><option value="">{contactsLoading ? 'Carregando membros…' : 'Selecione quem receberá'}</option>{shareContacts.map((person) => <option key={person.id} value={person.id}>{person.name}</option>)}</select></Field>
+      <Field label="Resumo da mensagem"><textarea value={shareText} onChange={(event) => setShareText(event.currentTarget.value)} required maxLength="2000" rows="8" /></Field>
+      <div className="modal-actions"><button type="button" className="secondary-button" onClick={() => setShareSale(null)} disabled={sharing}>Cancelar</button><button className="primary-button" disabled={sharing || contactsLoading || !shareRecipientId || !shareText.trim()}><Send size={16} />{sharing ? 'Enviando…' : 'Enviar pelo chat'}</button></div>
+    </form></Modal>}
+  </>;
 }
 
 function BillingPage({ sales, quotes, profiles, onRun, user, profile }) {
