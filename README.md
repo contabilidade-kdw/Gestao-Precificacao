@@ -50,15 +50,11 @@ Use `npm run build:demo` somente para testar sem conexão com o Supabase. A demo
 
 As variáveis `VITE_*` são públicas e ficam incluídas no frontend compilado; isso inclui a configuração pública do Firebase e a chave Supabase anon. **Nunca** use a chave `service_role`, credenciais de conta de serviço Firebase ou segredos do WhatsApp em `VITE_*`, no navegador ou no repositório.
 
-### Publicar a versão oficial no GitHub Pages
+### Publicar na Hostinger
 
-O workflow `.github/workflows/deploy.yml` publica a versão conectada ao Supabase quando há push na branch `main`. No GitHub, em **Settings → Secrets and variables → Actions**, configure:
+O workflow `.github/workflows/deploy.yml` é acionado por push na branch `main`, executa `npm ci` e `npm run build` com Node.js 20 e publica o conteúdo de `dist` na branch `deploy`. Configure em **GitHub → Settings → Secrets and variables → Actions** os secrets Firebase e Supabase listados no próprio workflow. Os valores `VITE_*` são incluídos no JavaScript compilado; use somente a chave Supabase `anon`/`publishable`, nunca a chave `service_role`.
 
-- variáveis `VITE_FIREBASE_API_KEY`, `VITE_FIREBASE_AUTH_DOMAIN`, `VITE_FIREBASE_PROJECT_ID`, `VITE_FIREBASE_STORAGE_BUCKET`, `VITE_FIREBASE_MESSAGING_SENDER_ID` e `VITE_FIREBASE_APP_ID` com a configuração pública do app Web Firebase;
-- variável `VITE_SUPABASE_URL` com a URL raiz do projeto Supabase, sem `/rest/v1/`;
-- secret `VITE_SUPABASE_ANON_KEY` com a chave pública `anon`/`publishable`. Ela será incluída no JavaScript do site, portanto nunca use aqui a chave `service_role`.
-
-Em **Settings → Pages**, selecione **GitHub Actions** como origem. No Firebase, adicione o endereço publicado aos domínios autorizados. Para este repositório, o endereço padrão é `contabilidade-kdw.github.io` (se estiver usando domínio personalizado, adicione esse domínio). O workflow interrompe a publicação se alguma variável Firebase ou Supabase necessária estiver ausente; sem configuração, o app não troca silenciosamente para demonstração.
+Para hospedar na raiz do domínio, configure `base: '/'` em `vite.config.js` e envie o conteúdo da branch `deploy` para a pasta `public_html` da Hostinger. O arquivo `public/.htaccess` é copiado para `dist` e direciona rotas SPA para `index.html`. Adicione o domínio final à lista de domínios autorizados do Firebase.
 
 Os registros da demonstração ficam no `localStorage` do navegador e **não são transferidos automaticamente** para o Supabase. Depois da publicação oficial, os novos cadastros e alterações serão gravados no Supabase, respeitando o perfil, as permissões e as políticas RLS.
 
