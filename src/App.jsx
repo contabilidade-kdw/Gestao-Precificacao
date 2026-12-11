@@ -4,13 +4,13 @@ import {
   signOut, updateProfile,
 } from 'firebase/auth';
 import {
-  addDoc, adjustProductStock, approveQuote, authenticateDemo, cancelQuoteExceptionally, cancelQuoteOutOfTerm, collection, deleteDoc, deleteRejectedQuote, deleteStockReportProduct, doc, finalizeQuoteSale, getDemoAdmin, getDoc,
-  ensureFirebaseProfile, importStockBatch, importStockReportBatch, isQuoteExpired, listChatContacts, listChatConversations, listChatMessages, listHistoryActors, listProfiles, listStockReportProducts, onSnapshot, query, resetDemoData,
+  addDoc, adjustProductStock, approveQuote, assignQuoteNumber, authenticateDemo, cancelQuoteExceptionally, cancelQuoteOutOfTerm, collection, deleteClient, deleteDoc, deleteRejectedQuote, deleteStockReportProduct, doc, finalizeQuoteSale, getDemoAdmin, getDoc,
+  ensureFirebaseProfile, importStockBatch, importStockReportBatch, isQuoteExpired, listChatContacts, listChatConversations, listChatMessages, listClients, listHistoryActors, listProfiles, listStockReportProducts, onSnapshot, query, resetDemoData,
   cancelSaleInvoice, registerSaleInvoice, rejectQuote, sendChatMessage, where, writeBatch,
-  serverTimestamp, setDoc, updateDoc,
+  nextQuoteNumber, saveClient, serverTimestamp, setDoc, updateDoc,
 } from './data.js';
 import {
-  Activity, ArrowDownToLine, ArrowUpFromLine, BadgeDollarSign, Boxes,
+  Activity, ArrowDownToLine, ArrowUpFromLine, BadgeDollarSign, Boxes, Building2,
   Ban, Check, CheckCheck, ChevronDown, CircleDollarSign, ClipboardList, Download, FileText,
   History, LayoutDashboard, LogOut, MessageCircle, Package, Pencil, Plus, Search, Send, ShieldCheck,
   RotateCcw, ShoppingCart, Tag, Trash2, Upload, Users, X, Monitor,
@@ -20,6 +20,8 @@ import { firebaseAuth, firebaseConfigured } from './firebase.js';
 import { parseErpStockFile, parseStockFile, planStockImport } from './stockImport.js';
 import { parseStockMovementReport } from './utils/stockReportParser.js';
 import { parseDreFile } from './dreImport.js';
+import { parseQuotePdf } from './quoteImport.js';
+import { parseCnpjCardPdf } from './cnpjCardImport.js';
 import { loadDreAttachment, removeDreAttachment, saveDreAttachment } from './dreAttachments.js';
 import { FinishedProductsCatalog, MaterialsCatalog } from './StockCatalogs.jsx';
 import {
@@ -31,6 +33,7 @@ const screens = [
   { id: 'produtos', label: 'Estoque produtos acabados', icon: Package },
   { id: 'cadastro-produto', label: 'Cadastro e composição de custo do produto acabado', navLabel: 'Cadastro e composição', permission: 'produtos', icon: ClipboardList },
   { id: 'estoque', label: 'Estoque de materiais', icon: Boxes },
+  { id: 'clientes', label: 'Cadastro de Clientes', icon: Building2 },
   { id: 'orcamentos', label: 'Orçamentos', icon: FileText },
   { id: 'vendas', label: 'Vendas realizadas', icon: ShoppingCart },
   { id: 'faturamento', label: 'Faturamento', icon: BadgeDollarSign },
@@ -71,6 +74,74 @@ const readProductDraft = () => {
 const roundMoney = (value) => Math.round((Number(value) + Number.EPSILON) * 100) / 100;
 const uid = () => Math.random().toString(36).slice(2, 10);
 const asNumber = (value) => Number.parseFloat(value) || 0;
+const emptyClientDraft = () => ({
+  cnpj: '', razao_social: '', nome_fantasia: '', logradouro: '', numero: '',
+  complemento: '', bairro: '', municipio: '', uf: '', cep: '', email: '',
+  telefone: '', particularidades: '',
+});
+const emptyQuoteLine = () => ({
+  productId: '', productName: '', description: '', quantity: '1', margin: '30',
+  unitPrice: '', priceSource: 'suggested',
+});
+const quoteLineItems = (quote) => Array.isArray(quote?.items) && quote.items.length
+  ? quote.items
+  : quote?.productId || quote?.productName
+    ? [{
+      productId: quote.productId || '',
+      productName: quote.productName || '',
+      description: quote.description || '',
+      quantity: quote.quantity || 0,
+      unitCost: quote.unitCost || 0,
+      listUnitPrice: quote.listUnitPrice ?? quote.unitPrice ?? 0,
+      unitPrice: quote.unitPrice || 0,
+      margin: quote.margin || 0,
+      discountPercent: quote.discountPercent || 0,
+      discountAmount: quote.discountAmount || 0,
+      subtotal: quote.subtotal,
+      total: quote.total,
+    }]
+    : [];
+const quoteDisplayLineItems = (quote) => {
+  const additionalCosts = [];
+  const displacement = Number(quote?.displacement) || 0;
+  const installationCost = Number(quote?.installationCost) || 0;
+  if (quote?.includeDisplacement || displacement > 0) {
+    additionalCosts.push({
+      category: 'DESLOCAMENTO',
+      productName: 'DESLOCAMENTO',
+      description: 'Custo do deslocamento',
+      isAdditionalCost: true,
+      quantity: 1,
+      listUnitPrice: displacement,
+      unitPrice: displacement,
+      subtotal: displacement,
+      total: displacement,
+      discountPercent: 0,
+      discountAmount: 0,
+    });
+  }
+  if (quote?.includeInstallation || installationCost > 0) {
+    additionalCosts.push({
+      category: 'INSTALAÇÃO',
+      productName: 'INSTALAÇÃO',
+      description: 'Custo da instalação',
+      isAdditionalCost: true,
+      quantity: 1,
+      listUnitPrice: installationCost,
+      unitPrice: installationCost,
+      subtotal: installationCost,
+      total: installationCost,
+      discountPercent: 0,
+      discountAmount: 0,
+    });
+  }
+  return [...quoteLineItems(quote), ...additionalCosts];
+};
+const normalizeProductName = (value) => String(value || '')
+  .normalize('NFD')
+  .replace(/[\u0300-\u036f]/g, '')
+  .toLocaleLowerCase('pt-BR')
+  .replace(/[^a-z0-9]/g, '');
 const normalizePhone = (value) => String(value || '').replace(/\D/g, '');
 const userError = (error) => {
   const messages = {
@@ -103,8 +174,7 @@ function Modal({ title, onClose, children, className = '', closeDisabled = false
 }
 
 function QuotePreview({ quote, pending = false }) {
-  const discount = `${Number(quote.discountPercent) || 0}% · ${money(quote.discountAmount)}`;
-  const status = quote.exceptionalCancelled ? 'Cancelado excepcionalmente'
+  const status = quote.exceptionalCancelled || quote.status === 'exceptionally_cancelled' ? 'Cancelado excepcionalmente'
     : quote.outOfTermCancelled ? 'Cancelado fora do prazo'
       : quote.status === 'effective' ? 'Venda registrada'
         : quote.status === 'approved' ? 'Aprovado'
@@ -113,16 +183,35 @@ function QuotePreview({ quote, pending = false }) {
     {pending && <div className="quote-preview-watermark" aria-hidden="true">Pendente de aprovação</div>}
     <div className="quote-preview-content">
       <header className="quote-preview-header"><strong>ATRATIVA</strong><span>ORÇAMENTO</span></header>
-      <section className="quote-preview-customer"><span>Cliente</span><strong>{quote.customer || '—'}</strong>{quote.customerEmail && <small>{quote.customerEmail}</small>}</section>
+      <section className="quote-preview-customer">
+        <span>Cliente</span><strong>{quote.customer || '—'}</strong>
+        {quote.customerTradeName && <small>Nome fantasia: {quote.customerTradeName}</small>}
+        {quote.customerDocument && <small>CPF/CNPJ: {quote.customerDocument}</small>}
+        {(quote.customerStreet || quote.customerCity || quote.customerPostalCode) && <small>
+          {[quote.customerStreet, quote.customerNumber, quote.customerComplement, quote.customerNeighborhood, quote.customerCity, quote.customerState, quote.customerPostalCode]
+            .filter(Boolean).join(', ')}
+        </small>}
+        {quote.customerEmail && <small>E-mail: {quote.customerEmail}</small>}
+        {quote.customerPhone && <small>Telefone: {quote.customerPhone}</small>}
+      </section>
       <div className="quote-preview-details">
         <div><span>Data do orçamento</span><strong>{dateLabel(quote.createdAt)}</strong></div>
         <div><span>Válido até</span><strong>{dateOnlyLabel(quote.validUntil)}</strong></div>
         <div><span>Forma de pagamento</span><strong>{quote.paymentMethod || 'A combinar'}</strong></div>
         <div><span>Condição de pagamento</span><strong>{quote.paymentTerms || 'A combinar'}</strong></div>
+        {quote.sourceDocumentNumber && <div><span>Documento importado</span><strong>{quote.sourceDocumentNumber}{quote.sourceDocumentDate ? ` · ${quote.sourceDocumentDate}` : ''}</strong></div>}
       </div>
       <div className="quote-preview-items">
         <div className="quote-preview-item quote-preview-item-heading"><span>Produto</span><span>Qtd.</span><span>Preço unit.</span><span>Desconto</span><span>Total</span></div>
-        <div className="quote-preview-item"><strong>{quote.productName || '—'}</strong><span>{quote.quantity || 0}</span><span>{money(quote.unitPrice)}</span><span>{discount}</span><strong>{money(quote.total)}</strong></div>
+        {quoteDisplayLineItems(quote).map((item, index) => {
+          const itemTotal = item.total ?? roundMoney(Number(item.quantity) * Number(item.unitPrice));
+          const itemDiscount = item.isAdditionalCost ? '—'
+            : `${Number(item.discountPercent ?? quote.discountPercent) || 0}% · ${money(item.discountAmount || 0)}`;
+          return <div className="quote-preview-item" key={`${item.productId || item.productName}-${index}`}>
+            <div><strong>{item.productName || '—'}</strong>{item.description && <small>{item.description}</small>}</div>
+            <span>{item.quantity || 0}</span><span>{money(item.unitPrice)}</span><span>{itemDiscount}</span><strong>{money(itemTotal)}</strong>
+          </div>;
+        })}
       </div>
       <div className="quote-preview-total"><span>Total do orçamento</span><strong>{money(quote.total)}</strong></div>
       <div className="quote-preview-status"><span>Status</span><strong>{status}</strong>{Number(quote.revisionNumber) > 1 && <small>Revisão {quote.revisionNumber}</small>}</div>
@@ -130,144 +219,267 @@ function QuotePreview({ quote, pending = false }) {
   </article>;
 }
 
-async function exportQuotePdf(quote, profiles, onRun, sourceScreen = 'orcamentos') {
-  const profileNames = new Map((profiles || []).map((person) => [person.id, person.name || person.email || '']));
-  const quoteCreatorName = quote.createdByName || profileNames.get(quote.createdBy) || '—';
-  const quoteApproverName = quote.approvedByName || profileNames.get(quote.approvedBy) || '—';
+async function exportQuotePdf(quote, onRun, sourceScreen = 'orcamentos') {
   await onRun(async () => {
+    if (quote.exceptionalCancelled || quote.status === 'exceptionally_cancelled') {
+      throw new Error('Orçamentos cancelados excepcionalmente não podem ser exportados.');
+    }
     const { jsPDF } = await import('jspdf');
+    const quoteNumber = Number(quote.quoteNumber) || await assignQuoteNumber(quote.id);
     const pdf = new jsPDF({ unit: 'mm', format: 'a4' });
     const pageWidth = pdf.internal.pageSize.getWidth();
     const pageHeight = pdf.internal.pageSize.getHeight();
-    const margin = 18;
-    let y = 24;
-
-    pdf.setProperties({ title: `Orçamento - ${quote.customer}`, author: 'Atrativa' });
-    pdf.setFont('helvetica', 'bold');
-    pdf.setFontSize(20);
-    pdf.text('ATRATIVA', margin, y);
-    pdf.setFontSize(12);
-    pdf.text('ORÇAMENTO', pageWidth - margin, y, { align: 'right' });
-    y += 7;
-    pdf.setDrawColor(220, 226, 236);
-    pdf.line(margin, y, pageWidth - margin, y);
-    y += 12;
-
-    const addField = (label, value) => {
-      const labelText = `${label}:`;
-      pdf.setFontSize(9);
-      pdf.setFont('helvetica', 'bold');
-      const valueX = margin + pdf.getTextWidth(labelText) + 4;
-      const valueLines = pdf.splitTextToSize(String(value || '—'), pageWidth - margin - valueX);
-      pdf.text(labelText, margin, y);
-      pdf.setFont('helvetica', 'normal');
-      pdf.text(valueLines, valueX, y);
-      y += Math.max(5, valueLines.length * 5) + 3;
-      if (y > pageHeight - margin - 10) {
-        pdf.addPage();
-        y = margin;
-      }
-    };
-
-    addField('Cliente', quote.customer);
-    if (quote.customerEmail) addField('E-mail', quote.customerEmail);
-    addField('Data do orçamento', dateLabel(quote.createdAt));
-    addField('Válido até', dateOnlyLabel(quote.validUntil));
-    addField('Forma de pagamento', quote.paymentMethod || 'A combinar');
-    addField('Condição de pagamento', quote.paymentTerms || 'A combinar');
-    y += 3;
-
+    const margin = 12;
+    const contentWidth = pageWidth - margin * 2;
+    const bottomMargin = 12;
     const columns = [
-      { label: 'Produto', width: 64 },
-      { label: 'Qtd.', width: 16 },
-      { label: 'Preço unit.', width: 30 },
-      { label: 'Desconto', width: 33 },
-      { label: 'Total', width: 31 },
+      { label: 'Qt.', width: 10, align: 'center' },
+      { label: 'Produto/Serviço', width: 80, align: 'left' },
+      { label: 'Valor Unit.', width: 26, align: 'right' },
+      { label: '% IPI', width: 16, align: 'right' },
+      { label: 'Valor IPI', width: 24, align: 'right' },
+      { label: 'Subtotal', width: 30, align: 'right' },
     ];
-    const rowValues = [
-      quote.productName,
-      String(quote.quantity),
-      money(quote.unitPrice).replace(/\u00a0/g, ' '),
-      `${Number(quote.discountPercent) || 0}% (${money(quote.discountAmount).replace(/\u00a0/g, ' ')})`,
-      money(quote.total).replace(/\u00a0/g, ' '),
-    ];
-    const rowLines = rowValues.map((value, index) => pdf.splitTextToSize(value, columns[index].width - 4));
-    const rowHeight = Math.max(12, ...rowLines.map((lines) => lines.length * 5 + 6));
-    const drawRow = (lines, height, header = false) => {
-      let x = margin;
-      columns.forEach((column, index) => {
-        if (header) {
-          pdf.setFillColor(243, 246, 251);
-          pdf.rect(x, y, column.width, height, 'F');
-        }
-        pdf.setDrawColor(220, 226, 236);
-        pdf.rect(x, y, column.width, height);
-        pdf.setFont('helvetica', header ? 'bold' : 'normal');
-        pdf.setFontSize(header ? 8 : 9);
-        pdf.setTextColor(52, 64, 84);
-        pdf.text(lines[index], x + 2, y + 5);
-        x += column.width;
-      });
-      y += height;
-    };
-
-    drawRow(columns.map((column) => [column.label]), 9, true);
-    if (y + rowHeight > pageHeight - margin) {
-      pdf.addPage();
-      y = margin;
-    }
-    drawRow(rowLines, rowHeight);
-    y += 12;
-    if (y + 16 > pageHeight - margin) {
-      pdf.addPage();
-      y = margin;
-    }
-    pdf.setFont('helvetica', 'bold');
-    pdf.setFontSize(12);
-    pdf.text(`Total do orçamento: ${money(quote.total).replace(/\u00a0/g, ' ')}`, pageWidth - margin, y, { align: 'right' });
-    y += 9;
-    pdf.setFont('helvetica', 'normal');
-    pdf.setFontSize(9);
-    pdf.text(`Status: ${quote.status === 'effective' ? 'Venda registrada' : 'Aprovado'}`, margin, y);
-    if (Number(quote.revisionNumber) > 1) {
-      pdf.text(`Revisão ${quote.revisionNumber}`, pageWidth - margin, y, { align: 'right' });
-    }
-    y += 9;
-
-    const additionalFields = [
-      ['Criado por', quoteCreatorName],
-      ['Aprovado por', quoteApproverName],
-    ].map(([label, value]) => {
-      const labelText = `${label}:`;
-      pdf.setFont('helvetica', 'bold');
-      pdf.setFontSize(9);
-      const valueX = margin + pdf.getTextWidth(labelText) + 4;
+    const formatDecimal = (value) => new Intl.NumberFormat('pt-BR', {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    }).format(Number(value) || 0);
+    const productLineItems = quoteLineItems(quote);
+    const lineItems = quoteDisplayLineItems(quote).map((item) => {
+      const quantity = Number(item.quantity) || 0;
+      const listUnitPrice = Number(item.listUnitPrice ?? item.unitPrice) || 0;
+      const subtotal = Number(item.subtotal ?? quantity * listUnitPrice);
       return {
-        labelText,
-        valueX,
-        valueLines: pdf.splitTextToSize(String(value || '—'), pageWidth - margin - valueX),
+        item,
+        quantity,
+        listUnitPrice,
+        subtotal,
+        ipiPercent: Number(item.ipiPercent) || 0,
+        ipiAmount: Number(item.ipiAmount ?? item.ipiValue) || 0,
       };
     });
-    const additionalInfoHeight = 8 + additionalFields.reduce(
-      (height, field) => height + Math.max(5, field.valueLines.length * 5) + 3,
+    const subtotal = Number(quote.subtotal ?? productLineItems.reduce(
+      (sum, item) => sum + Number(item.subtotal ?? Number(item.quantity) * Number(item.listUnitPrice ?? item.unitPrice)),
       0,
-    );
-    if (y + additionalInfoHeight > pageHeight - margin) {
-      pdf.addPage();
-      y = margin;
-    }
-    pdf.setFont('helvetica', 'bold');
-    pdf.setFontSize(10);
-    pdf.text('Informações Adicionais', margin, y);
-    y += 7;
-    additionalFields.forEach((field) => {
-      pdf.setFont('helvetica', 'bold');
-      pdf.setFontSize(9);
-      pdf.text(field.labelText, margin, y);
-      pdf.setFont('helvetica', 'normal');
-      pdf.text(field.valueLines, field.valueX, y);
-      y += Math.max(5, field.valueLines.length * 5) + 3;
+    ));
+    const totalIpi = lineItems.reduce((sum, item) => sum + item.ipiAmount, 0);
+    const displacement = Number(quote.displacement) || 0;
+    const installationCost = Number(quote.installationCost) || 0;
+    const discountAmount = Number(quote.discountAmount ?? subtotal - Number(quote.total ?? subtotal));
+    const total = Number(quote.total ?? subtotal - discountAmount + totalIpi + displacement + installationCost);
+    const validityDays = Number(quote.validityDays) || 30;
+    const logoResponse = await fetch(`${import.meta.env.BASE_URL}atrativa-logo.jpeg`);
+    if (!logoResponse.ok) throw new Error('Não foi possível carregar o logotipo da empresa para o orçamento.');
+    const logoBlob = await logoResponse.blob();
+    const logoData = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (typeof reader.result === 'string') resolve(reader.result);
+        else reject(new Error('Não foi possível preparar o logotipo para o orçamento.'));
+      };
+      reader.onerror = () => reject(reader.error || new Error('Não foi possível ler o logotipo da empresa.'));
+      reader.readAsDataURL(logoBlob);
     });
+    let y = 10;
+
+    pdf.setProperties({ title: `Orçamento ${quoteNumber} - ${quote.customer}`, author: 'Atrativa' });
+    pdf.setDrawColor(45, 45, 45);
+    pdf.setLineWidth(0.25);
+    pdf.line(margin, y, pageWidth - margin, y);
+    pdf.addImage(logoData, 'JPEG', margin, y + 3, 27, 27);
+    const companyX = margin + 32;
+    const companyWidth = contentWidth - 32 - 48;
+    pdf.setFont('helvetica', 'bold');
+    pdf.setFontSize(7);
+    pdf.setTextColor(25, 25, 25);
+    pdf.text('ATRATIVA COMUNICACAO VISUAL LTDA', companyX, y + 8);
+    pdf.text('(47) 3375-0461', companyX + companyWidth, y + 8, { align: 'right' });
+    pdf.setFont('helvetica', 'normal');
+    pdf.setFontSize(5.8);
+    pdf.text('RODOVIA BR 280 LUIZ HENRIQUE DA SILVEIRA, 417 - CENTRO - CORUPA/SC - CEP: 89390-170', companyX, y + 14);
+    pdf.text('CNPJ: 19.882.445/0001-70     INSCRIÇÃO ESTADUAL: 257301810', companyX, y + 20);
+    const quoteBoxX = pageWidth - margin - 44;
+    const quoteBoxY = y + 2;
+    pdf.setDrawColor(50, 50, 50);
+    pdf.rect(quoteBoxX, quoteBoxY, 44, 29);
+    pdf.setFont('helvetica', 'bold');
+    pdf.setFontSize(7);
+    pdf.text('ORÇAMENTO', quoteBoxX + 22, quoteBoxY + 7, { align: 'center' });
+    pdf.setFontSize(11);
+    pdf.text(String(quoteNumber), quoteBoxX + 22, quoteBoxY + 16, { align: 'center' });
+    pdf.setFontSize(6);
+    pdf.text(dateLabel(quote.createdAt), quoteBoxX + 22, quoteBoxY + 24, { align: 'center' });
+    y = 43;
+    pdf.setDrawColor(45, 45, 45);
+    pdf.line(margin, y, pageWidth - margin, y);
+    y += 5;
+
+    const clientBoxY = y;
+    const clientDocument = String(quote.customerDocument || '').trim() || '—';
+    const customerAddress = `Logradouro: ${quote.customerStreet || '—'}, Nº ${quote.customerNumber || '—'}${quote.customerComplement ? `, Complemento: ${quote.customerComplement}` : ''}, Bairro: ${quote.customerNeighborhood || '—'}`;
+    const customerAddressLines = pdf.splitTextToSize(customerAddress, contentWidth - 6);
+    const customerCity = `Cidade: ${quote.customerCity || '—'}   UF: ${quote.customerState || '—'}`;
+    const customerPostalCode = `CEP: ${quote.customerPostalCode || '—'}`;
+    const addressValueY = clientBoxY + 20;
+    const cityLabelY = addressValueY + customerAddressLines.length * 3.2 + 4;
+    const contactLabelY = cityLabelY + 9;
+    const clientBoxHeight = contactLabelY + 8 - clientBoxY;
+    pdf.setDrawColor(45, 45, 45);
+    pdf.rect(margin, clientBoxY, contentWidth, clientBoxHeight);
+    pdf.setFont('helvetica', 'bold');
+    pdf.setFontSize(5.5);
+    pdf.setTextColor(35, 35, 35);
+    pdf.text('RAZÃO SOCIAL / NOME DO CLIENTE', margin + 3, clientBoxY + 5);
+    pdf.text('CNPJ / CPF', margin + 124, clientBoxY + 5);
+    pdf.setFont('helvetica', 'normal');
+    pdf.setFontSize(6.5);
+    pdf.text(String(quote.customer || '—'), margin + 3, clientBoxY + 10);
+    pdf.text(clientDocument, margin + 124, clientBoxY + 10);
+    pdf.setFont('helvetica', 'bold');
+    pdf.setFontSize(5.5);
+    pdf.text('ENDEREÇO', margin + 3, clientBoxY + 16);
+    pdf.setFont('helvetica', 'normal');
+    pdf.setFontSize(6.2);
+    pdf.text(customerAddressLines, margin + 3, addressValueY);
+    pdf.setFont('helvetica', 'bold');
+    pdf.setFontSize(5.5);
+    pdf.text('CIDADE / UF', margin + 3, cityLabelY);
+    pdf.text('CEP', margin + 124, cityLabelY);
+    pdf.setFont('helvetica', 'normal');
+    pdf.setFontSize(6.2);
+    pdf.text(customerCity, margin + 3, cityLabelY + 5);
+    pdf.text(customerPostalCode.replace('CEP: ', ''), margin + 124, cityLabelY + 5);
+    pdf.setFont('helvetica', 'bold');
+    pdf.setFontSize(5.5);
+    pdf.text('E-MAIL', margin + 3, contactLabelY);
+    pdf.text('TELEFONE', margin + 124, contactLabelY);
+    pdf.setFont('helvetica', 'normal');
+    pdf.setFontSize(6.2);
+    pdf.text(pdf.splitTextToSize(String(quote.customerEmail || '—'), 115).slice(0, 1), margin + 3, contactLabelY + 5);
+    pdf.text(String(quote.customerPhone || '—'), margin + 124, contactLabelY + 5);
+    y = clientBoxY + clientBoxHeight + 5;
+
+    const drawTableHeader = () => {
+      let x = margin;
+      pdf.setDrawColor(55, 55, 55);
+      pdf.setFont('helvetica', 'bold');
+      pdf.setFontSize(6.2);
+      pdf.setTextColor(25, 25, 25);
+      columns.forEach((column) => {
+        pdf.setFillColor(239, 240, 242);
+        pdf.rect(x, y, column.width, 7, 'FD');
+        const textX = column.align === 'right' ? x + column.width - 2
+          : column.align === 'center' ? x + column.width / 2 : x + 2;
+        pdf.text(column.label, textX, y + 4.7, { align: column.align });
+        x += column.width;
+      });
+      y += 7;
+    };
+    drawTableHeader();
+
+    lineItems.forEach(({ item, quantity, listUnitPrice, subtotal: itemSubtotal, ipiPercent, ipiAmount }) => {
+      const productNameLines = pdf.splitTextToSize(String(item.category || item.productName || '—'), columns[1].width - 4);
+      const descriptionLines = item.description
+        ? pdf.splitTextToSize(String(item.description), columns[1].width - 4)
+        : [];
+      const rowHeight = Math.max(9, productNameLines.length * 3.2 + descriptionLines.length * 2.8 + 4);
+      const reservedHeight = 45 + 22;
+      if (y + rowHeight > pageHeight - bottomMargin - reservedHeight) {
+        pdf.addPage();
+        y = margin;
+        drawTableHeader();
+      }
+      let x = margin;
+      columns.forEach((column) => {
+        pdf.setDrawColor(55, 55, 55);
+        pdf.rect(x, y, column.width, rowHeight);
+        x += column.width;
+      });
+      x = margin;
+      pdf.setFont('helvetica', 'normal');
+      pdf.setFontSize(6);
+      pdf.setTextColor(25, 25, 25);
+      pdf.text(String(quantity), x + columns[0].width / 2, y + rowHeight / 2 + 1, { align: 'center' });
+      x += columns[0].width;
+      pdf.setFont('helvetica', 'bold');
+      pdf.setFontSize(6.4);
+      productNameLines.forEach((line, index) => pdf.text(line, x + 2, y + 3.3 + index * 3.2));
+      pdf.setFont('helvetica', 'normal');
+      pdf.setFontSize(5.4);
+      pdf.setTextColor(75, 75, 75);
+      descriptionLines.forEach((line, index) => pdf.text(line, x + 2, y + 3.3 + productNameLines.length * 3.2 + index * 2.8));
+      x += columns[1].width;
+      const numericValues = [
+        { value: formatDecimal(listUnitPrice), column: columns[2] },
+        { value: formatDecimal(ipiPercent), column: columns[3] },
+        { value: formatDecimal(ipiAmount), column: columns[4] },
+        { value: formatDecimal(itemSubtotal), column: columns[5] },
+      ];
+      numericValues.forEach(({ value, column }) => {
+        pdf.setFont('helvetica', 'normal');
+        pdf.setFontSize(6);
+        pdf.setTextColor(25, 25, 25);
+        pdf.text(value, x + column.width - 2, y + rowHeight / 2 + 1, { align: 'right' });
+        x += column.width;
+      });
+      y += rowHeight;
+    });
+
+    const summaryHeight = 45;
+    let summaryY = y + 4;
+    if (summaryY + summaryHeight > pageHeight - bottomMargin - 18) {
+      pdf.addPage();
+      summaryY = margin;
+    }
+    const totalsWidth = 76;
+    const notesGap = 4;
+    const notesWidth = contentWidth - totalsWidth - notesGap;
+    const totalsX = margin + notesWidth + notesGap;
+    pdf.setDrawColor(45, 45, 45);
+    pdf.rect(margin, summaryY, notesWidth, summaryHeight);
+    pdf.setFont('helvetica', 'bold');
+    pdf.setFontSize(6.5);
+    pdf.setTextColor(25, 25, 25);
+    pdf.text('Observação:', margin + 3, summaryY + 5);
+    const observation = String(quote.observation || '').trim();
+    if (observation) {
+      pdf.setFont('helvetica', 'normal');
+      pdf.setFontSize(5.8);
+      pdf.text(pdf.splitTextToSize(observation, notesWidth - 6).slice(0, 3), margin + 3, summaryY + 10);
+    }
+    pdf.setFont('helvetica', 'normal');
+    pdf.setFontSize(5.8);
+    const payment = [quote.paymentMethod, quote.paymentTerms].filter(Boolean).join(' · ');
+    if (payment) pdf.text(`Condições de pagamento: ${payment}`, margin + 3, summaryY + summaryHeight - 3);
+
+    const totalRows = [
+      ['Valor líquido', subtotal],
+      ['Desconto', discountAmount],
+      ['Total IPI', totalIpi],
+      ['Deslocamento', displacement],
+      ['Instalação', installationCost],
+      ['Valor total', total],
+    ];
+    const totalRowHeight = summaryHeight / totalRows.length;
+    totalRows.forEach(([label, amount], index) => {
+      const rowY = summaryY + index * totalRowHeight;
+      const isFinal = index === totalRows.length - 1;
+      pdf.setFillColor(isFinal ? 232 : index % 2 ? 247 : 255, isFinal ? 234 : index % 2 ? 247 : 255, isFinal ? 237 : index % 2 ? 247 : 255);
+      pdf.setDrawColor(45, 45, 45);
+      pdf.rect(totalsX, rowY, totalsWidth, totalRowHeight, 'FD');
+      pdf.setFont('helvetica', isFinal ? 'bold' : 'normal');
+      pdf.setFontSize(isFinal ? 6.8 : 6);
+      pdf.setTextColor(25, 25, 25);
+      pdf.text(label, totalsX + 3, rowY + totalRowHeight / 2 + 1.1);
+      pdf.text(formatDecimal(amount), totalsX + totalsWidth - 3, rowY + totalRowHeight / 2 + 1.1, { align: 'right' });
+    });
+
+    const footerLineY = pageHeight - bottomMargin - 6;
+    pdf.setDrawColor(45, 45, 45);
+    pdf.line(margin, footerLineY, pageWidth - margin, footerLineY);
+    pdf.setFont('helvetica', 'bold');
+    pdf.setFontSize(8);
+    pdf.text(`VALIDADE DA PROPOSTA: ${validityDays} DIAS`, margin, pageHeight - bottomMargin);
 
     const safeCustomer = String(quote.customer || 'cliente')
       .normalize('NFD')
@@ -363,6 +575,7 @@ function App() {
   const [dreReports, setDreReports] = useState([]);
   const [dreSettings, setDreSettings] = useState([]);
   const [quotes, setQuotes] = useState([]);
+  const [customers, setCustomers] = useState([]);
   const [sales, setSales] = useState([]);
   const [movements, setMovements] = useState([]);
   const [stockReportMovements, setStockReportMovements] = useState([]);
@@ -459,6 +672,22 @@ function App() {
     ];
     return () => unsubscribers.forEach((unsubscribe) => unsubscribe());
   }, [user, profile]);
+
+  useEffect(() => {
+    if (!user?.uid || !profile?.active) {
+      setCustomers([]);
+      return undefined;
+    }
+    let active = true;
+    listClients(user.uid)
+      .then((records) => {
+        if (active) setCustomers(records);
+      })
+      .catch((issue) => {
+        if (active) setError(userError(issue));
+      });
+    return () => { active = false; };
+  }, [user?.uid, profile?.active]);
 
   useEffect(() => {
     if (!user || !profile?.active || profile.role === 'admin' || !profile.permissions?.includes('perfis') || demoMode) return undefined;
@@ -561,13 +790,15 @@ function App() {
   const currentScreen = screens.find((item) => item.id === screen);
   async function run(action, onFailure, auditEvent) {
     setError('');
-    try { await action(); } catch (issue) {
+    let result;
+    try { result = await action(); } catch (issue) {
       const message = userError(issue);
       setError(message);
       onFailure?.(message);
       return false;
     }
-    if (auditEvent) {
+    if (auditEvent && result?.alreadyApproved !== true
+      && result?.alreadyFinalized !== true && result?.alreadyCancelled !== true) {
       try {
         await addDoc(collection(db, 'auditLogs'), {
           actorId: user.uid,
@@ -588,8 +819,13 @@ function App() {
   const activeDreReportId = dreSettings.find((item) => item.id === 'active')?.reportId || '';
   const activeDreReport = dreReports.find((item) => item.id === activeDreReportId) || null;
   const sharedProps = {
-    products, materials, materialMovements, expenses, quotes, sales, movements, stockReportMovements,
+    products, materials, materialMovements, expenses, quotes, customers, sales, movements, stockReportMovements,
     stockReportProducts, profiles, auditLogs, profile, user, onRun: run, dreReports, activeDreReport,
+    onQuoteUpdated: (updatedQuote) => setQuotes((current) => current.map(
+      (quote) => quote.id === updatedQuote.id ? { ...quote, ...updatedQuote } : quote,
+    )),
+    onCustomersChanged: setCustomers,
+    onNavigate: setScreen,
     activeDreReportId, unreadMessages, onlineUserIds,
     productCost: (product) => productCost(product, products, expenses, activeDreReport, materials),
   };
@@ -597,7 +833,7 @@ function App() {
     <aside className="sidebar">
 
       <div className="nav-caption">MENU PRINCIPAL</div>
-      <nav>{visibleScreens.map(({ id, label, navLabel, icon: Icon }) => <button key={id} className={`nav-item ${id === 'cadastro-produto' ? 'composition-nav-item' : ''} ${screen === id ? 'selected' : ''}`} onClick={() => setScreen(id)}><Icon size={18} /><span>{navLabel || label}</span>{id === 'orcamentos' && quotes.filter((quote) => quote.status !== 'effective' && !quote.exceptionalCancelled).length > 0 && <span className="nav-count">{quotes.filter((quote) => quote.status !== 'effective' && !quote.exceptionalCancelled).length}</span>}{id === 'chat' && unreadMessages.length > 0 && <span className="chat-nav-unread-dot" role="img" aria-label="Mensagens não lidas" title="Mensagens não lidas" />}</button>)}</nav>
+      <nav>{visibleScreens.map(({ id, label, navLabel, icon: Icon }) => <button key={id} className={`nav-item ${id === 'cadastro-produto' ? 'composition-nav-item' : ''} ${screen === id ? 'selected' : ''}`} onClick={() => setScreen(id)}><Icon size={18} /><span>{navLabel || label}</span>{id === 'orcamentos' && quotes.filter((quote) => quote.status !== 'effective' && !quote.exceptionalCancelled && quote.status !== 'exceptionally_cancelled').length > 0 && <span className="nav-count">{quotes.filter((quote) => quote.status !== 'effective' && !quote.exceptionalCancelled && quote.status !== 'exceptionally_cancelled').length}</span>}{id === 'chat' && unreadMessages.length > 0 && <span className="chat-nav-unread-dot" role="img" aria-label="Mensagens não lidas" title="Mensagens não lidas" />}</button>)}</nav>
       <div className="sidebar-bottom"><div className="user-chip"><div className="avatar">{(profile.name || user.email || 'U').charAt(0).toUpperCase()}</div><div className="user-details"><strong>{profile.name || user.email}</strong><small>{profile.role === 'admin' ? 'Administrador' : profile.role === 'analyst' ? 'Analista' : 'Usuário autorizado'}</small></div><button className="icon-button logout" title="Sair" onClick={logout}><LogOut size={17} /></button></div></div>
     </aside>
     <main className="main-area"><header className={`topbar ${screen === 'cadastro-produto' ? 'composition-topbar' : ''}`}><div><p className="breadcrumb">Atrativa <span>/</span> {currentScreen?.label}</p><h1>{currentScreen?.label}</h1></div><div className="topbar-meta"><span className="live-dot" />{demoMode ? 'Demonstração local' : 'Dados sincronizados'}<ChevronDown size={15} /></div></header>
@@ -607,6 +843,7 @@ function App() {
         {screen === 'painel' && <Dashboard {...sharedProps} />}
         {screen === 'produtos' && <ProductsPage {...sharedProps} hideProductCatalog />}
         {screen === 'estoque' && <StockPage {...sharedProps} />}
+        {screen === 'clientes' && <ClientsPage {...sharedProps} />}
         {screen === 'orcamentos' && <QuotesPage {...sharedProps} />}
         {screen === 'vendas' && <SalesPage {...sharedProps} />}
         {screen === 'faturamento' && <BillingPage {...sharedProps} />}
@@ -1939,7 +2176,161 @@ function StockPage({ products, materials = [], materialMovements = [], expenses,
   </>;
 }
 
-function QuotesPage({ products, materials = [], expenses, quotes, profiles, onRun, user, profile, activeDreReport }) {
+function ClientsPage({ customers = [], user, onRun, onCustomersChanged }) {
+  const [draft, setDraft] = useState(emptyClientDraft);
+  const [editingId, setEditingId] = useState('');
+  const [search, setSearch] = useState('');
+  const [importing, setImporting] = useState(false);
+  const [importError, setImportError] = useState('');
+  const fileInput = useRef(null);
+
+  const visibleCustomers = customers.filter((customer) => (
+    `${customer.razao_social} ${customer.nome_fantasia} ${customer.cnpj}`
+      .toLocaleLowerCase('pt-BR')
+      .includes(search.trim().toLocaleLowerCase('pt-BR'))
+  ));
+
+  function updateDraftField(field, value) {
+    setDraft((current) => ({ ...current, [field]: value }));
+  }
+
+  function resetForm() {
+    setDraft(emptyClientDraft());
+    setEditingId('');
+    setImportError('');
+  }
+
+  async function importCnpjCard(event) {
+    const input = event.currentTarget;
+    const file = input.files?.[0];
+    if (!file) return;
+    setImporting(true);
+    setImportError('');
+    try {
+      const imported = await parseCnpjCardPdf(file);
+      setDraft((current) => ({ ...current, ...imported }));
+    } catch (issue) {
+      setImportError(userError(issue));
+    } finally {
+      setImporting(false);
+      input.value = '';
+    }
+  }
+
+  async function submitClient(event) {
+    event.preventDefault();
+    const payload = {
+      ...draft,
+      cnpj: draft.cnpj.trim(),
+      razao_social: draft.razao_social.trim(),
+      uf: draft.uf.trim().toUpperCase(),
+    };
+    const isEditing = Boolean(editingId);
+    const succeeded = await onRun(async () => {
+      const saved = await saveClient(payload, user.uid, editingId);
+      onCustomersChanged((current) => [...current.filter((item) => item.id !== saved.id), saved]
+        .sort((left, right) => left.razao_social.localeCompare(right.razao_social, 'pt-BR')));
+      return saved;
+    }, null, {
+      action: isEditing ? 'update' : 'create',
+      entity: 'cliente',
+      entityId: editingId,
+      sourceScreen: 'clientes',
+      summary: `${isEditing ? 'Atualizou' : 'Cadastrou'} o cliente ${payload.razao_social}.`,
+    });
+    if (succeeded) resetForm();
+  }
+
+  function editClient(customer) {
+    setDraft(Object.fromEntries(Object.keys(emptyClientDraft()).map((key) => [key, customer[key] || ''])));
+    setEditingId(customer.id);
+    setImportError('');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+
+  async function removeClient(customer) {
+    if (!window.confirm(`Excluir o cadastro de ${customer.razao_social}?`)) return;
+    const succeeded = await onRun(async () => {
+      await deleteClient(customer.id, user.uid);
+      onCustomersChanged((current) => current.filter((item) => item.id !== customer.id));
+    }, null, {
+      action: 'delete',
+      entity: 'cliente',
+      entityId: customer.id,
+      sourceScreen: 'clientes',
+      summary: `Excluiu o cliente ${customer.razao_social}.`,
+    });
+    if (succeeded && editingId === customer.id) resetForm();
+  }
+
+  return <>
+    <div className="welcome-row">
+      <div><h2>Cadastro de Clientes</h2><p className="muted">Gerencie os dados comerciais usados nos orçamentos.</p></div>
+    </div>
+    <div className="clients-layout">
+      <section className="panel clients-form-panel">
+        <div className="panel-heading">
+          <div><h2>{editingId ? 'Editar cliente' : 'Novo cliente'}</h2><p className="muted">Os dados ficam vinculados ao seu usuário.</p></div>
+          <button type="button" className="secondary-button" onClick={() => fileInput.current?.click()} disabled={importing}>
+            <Upload size={15} /> {importing ? 'Lendo PDF…' : 'Importar Cartão CNPJ (PDF)'}
+          </button>
+          <input ref={fileInput} type="file" accept="application/pdf,.pdf" onChange={importCnpjCard} hidden />
+        </div>
+        <form className="modal-form clients-form" onSubmit={submitClient}>
+          {importError && <p className="error-text" role="alert">{importError}</p>}
+          <Field label="CNPJ"><input name="cnpj" value={draft.cnpj} onChange={(event) => updateDraftField('cnpj', event.currentTarget.value)} maxLength={18} required placeholder="00.000.000/0000-00" /></Field>
+          <Field label="Razão Social"><input name="razao_social" value={draft.razao_social} onChange={(event) => updateDraftField('razao_social', event.currentTarget.value)} maxLength={180} required /></Field>
+          <Field label="Nome Fantasia"><input name="nome_fantasia" value={draft.nome_fantasia} onChange={(event) => updateDraftField('nome_fantasia', event.currentTarget.value)} maxLength={180} /></Field>
+          <div className="field-grid">
+            <Field label="Logradouro"><input name="logradouro" value={draft.logradouro} onChange={(event) => updateDraftField('logradouro', event.currentTarget.value)} maxLength={180} /></Field>
+            <Field label="Número"><input name="numero" value={draft.numero} onChange={(event) => updateDraftField('numero', event.currentTarget.value)} maxLength={30} /></Field>
+          </div>
+          <Field label="Complemento"><input name="complemento" value={draft.complemento} onChange={(event) => updateDraftField('complemento', event.currentTarget.value)} maxLength={120} /></Field>
+          <div className="field-grid">
+            <Field label="Bairro"><input name="bairro" value={draft.bairro} onChange={(event) => updateDraftField('bairro', event.currentTarget.value)} maxLength={120} /></Field>
+            <Field label="Município"><input name="municipio" value={draft.municipio} onChange={(event) => updateDraftField('municipio', event.currentTarget.value)} maxLength={120} /></Field>
+          </div>
+          <div className="field-grid">
+            <Field label="UF"><input name="uf" value={draft.uf} onChange={(event) => updateDraftField('uf', event.currentTarget.value.toUpperCase())} maxLength={2} /></Field>
+            <Field label="CEP"><input name="cep" value={draft.cep} onChange={(event) => updateDraftField('cep', event.currentTarget.value)} maxLength={9} placeholder="00000-000" /></Field>
+          </div>
+          <div className="field-grid">
+            <Field label="E-mail"><input name="email" type="email" value={draft.email} onChange={(event) => updateDraftField('email', event.currentTarget.value)} maxLength={254} /></Field>
+            <Field label="Telefone"><input name="telefone" type="tel" value={draft.telefone} onChange={(event) => updateDraftField('telefone', event.currentTarget.value)} maxLength={32} /></Field>
+          </div>
+          <Field label="Particularidades do Cliente"><textarea name="particularidades" rows="4" value={draft.particularidades} onChange={(event) => updateDraftField('particularidades', event.currentTarget.value)} maxLength={4000} placeholder="Observações comerciais ou técnicas para a equipe" /></Field>
+          <div className="modal-actions">
+            {editingId && <button type="button" className="secondary-button" onClick={resetForm}>Cancelar edição</button>}
+            <button type="submit" className="primary-button"><Check size={15} /> {editingId ? 'Salvar alterações' : 'Salvar cliente'}</button>
+          </div>
+        </form>
+      </section>
+      <section className="panel table-panel clients-list-panel">
+        <div className="panel-heading">
+          <div><h2>Clientes cadastrados</h2><p className="muted">{customers.length} {customers.length === 1 ? 'cliente' : 'clientes'}</p></div>
+          <Field label="Buscar"><input type="search" value={search} onChange={(event) => setSearch(event.currentTarget.value)} placeholder="Razão social, fantasia ou CNPJ" /></Field>
+        </div>
+        {visibleCustomers.length ? <div className="table-wrap">
+          <table>
+            <thead><tr><th>Razão social / fantasia</th><th>CNPJ</th><th>Município / UF</th><th>Telefone / e-mail</th><th>Ações</th></tr></thead>
+            <tbody>{visibleCustomers.map((customer) => <tr key={customer.id}>
+              <td><strong>{customer.razao_social}</strong>{customer.nome_fantasia && <small className="table-sub">{customer.nome_fantasia}</small>}</td>
+              <td>{customer.cnpj}</td>
+              <td>{[customer.municipio, customer.uf].filter(Boolean).join(' / ') || '—'}</td>
+              <td>{customer.telefone || '—'}{customer.email && <small className="table-sub">{customer.email}</small>}</td>
+              <td><div className="client-row-actions">
+                <button type="button" className="text-button" onClick={() => editClient(customer)} aria-label={`Editar ${customer.razao_social}`}><Pencil size={14} /> Editar</button>
+                <button type="button" className="text-button danger-text" onClick={() => removeClient(customer)} aria-label={`Excluir ${customer.razao_social}`}><Trash2 size={14} /> Excluir</button>
+              </div></td>
+            </tr>)}</tbody>
+          </table>
+        </div> : <div className="empty-state"><Building2 size={24} /><span>{customers.length ? 'Nenhum cliente corresponde à busca.' : 'Nenhum cliente cadastrado.'}</span></div>}
+      </section>
+    </div>
+  </>;
+}
+
+function QuotesPage({ products, materials = [], expenses, quotes, customers = [], profiles, onRun, onQuoteUpdated, user, profile, activeDreReport, onNavigate }) {
   const [modal, setModal] = useState(false);
   const [revisionQuote, setRevisionQuote] = useState(null);
   const [previewQuote, setPreviewQuote] = useState(null);
@@ -1951,9 +2342,19 @@ function QuotesPage({ products, materials = [], expenses, quotes, profiles, onRu
   const [customPeriodStart, setCustomPeriodStart] = useState(`${dateOnlyValue(new Date()).slice(0, 7)}-01`);
   const [customPeriodEnd, setCustomPeriodEnd] = useState(dateOnlyValue(new Date()));
   const [quoteDraft, setQuoteDraft] = useState({
-    customer: '', customerEmail: '', productId: '', quantity: '1', margin: '30',
-    unitPrice: '', discountPercent: '0', validityDays: '30', paymentMethod: 'Pix', installments: '1',
+    customerId: '', customer: '', customerDocument: '', customerTradeName: '',
+    customerStreet: '', customerNumber: '', customerComplement: '', customerNeighborhood: '',
+    customerCity: '', customerState: '', customerPostalCode: '', customerEmail: '',
+    customerPhone: '', customerParticularidades: '',
+    items: [emptyQuoteLine()], discountPercent: '0',
+    includeDisplacement: false, displacement: '',
+    includeInstallation: false, installationCost: '',
+    validityDays: '30', paymentMethod: 'Pix', installments: '1',
+    sourceDocumentNumber: '', sourceDocumentDate: '',
   });
+  const [quoteImporting, setQuoteImporting] = useState(false);
+  const [quoteImportError, setQuoteImportError] = useState('');
+  const quoteFileInput = useRef(null);
   const [outOfTermQuote, setOutOfTermQuote] = useState(null);
   const [outOfTermReason, setOutOfTermReason] = useState('');
   const [exceptionalQuote, setExceptionalQuote] = useState(null);
@@ -1966,6 +2367,13 @@ function QuotesPage({ products, materials = [], expenses, quotes, profiles, onRu
   const [shareError, setShareError] = useState('');
   const [contactsLoading, setContactsLoading] = useState(false);
   const [sharing, setSharing] = useState(false);
+  const unavailableQuoteCustomer = Boolean(
+    revisionQuote && quoteDraft.customer
+      && !customers.some((customer) => customer.id === quoteDraft.customerId),
+  );
+  const quoteCustomerSelectValue = unavailableQuoteCustomer
+    ? quoteDraft.customerId || '__snapshot__'
+    : quoteDraft.customerId;
 
   const eligibleProducts = useMemo(
     () => (products || []).filter(
@@ -1976,96 +2384,314 @@ function QuotesPage({ products, materials = [], expenses, quotes, profiles, onRu
     [products],
   );
 
+  function productForQuoteLine(line) {
+    return eligibleProducts.find((item) => item.id === line.productId)
+      || eligibleProducts.find((item) => normalizeProductName(item.name) === normalizeProductName(line.productName));
+  }
+
   function hasExceededStock(quote) {
     if (!quote) return false;
-    const product = (products || []).find((item) => item.id === quote.productId)
-      || (products || []).find((item) => String(item.name || '').trim().toLocaleLowerCase('pt-BR') === String(quote.productName || '').trim().toLocaleLowerCase('pt-BR'));
-    const availableStock = Number(product?.stock) || 0;
-    const requestedQuantity = Number(quote.quantity) || 0;
-    return requestedQuantity > availableStock;
+    const requested = new Map();
+    for (const line of quoteLineItems(quote)) {
+      const product = productForQuoteLine(line);
+      if (!product) return true;
+      requested.set(product.id, (requested.get(product.id) || 0) + (Number(line.quantity) || 0));
+    }
+    return Array.from(requested.entries()).some(([productId, quantity]) => {
+      const product = eligibleProducts.find((item) => item.id === productId);
+      return quantity > (Number(product?.stock) || 0);
+    });
   }
 
   function openQuoteForm(quote = null) {
     setRevisionQuote(quote);
+    setQuoteImportError('');
+    setQuoteImporting(false);
     if (quote) {
       const installments = Number(quote.installmentCount)
         || Number(String(quote.paymentTerms || '').match(/\d+/)?.[0])
         || 1;
+      const items = quoteLineItems(quote).map((line) => {
+        const product = eligibleProducts.find((item) => item.id === line.productId)
+          || eligibleProducts.find((item) => normalizeProductName(item.name) === normalizeProductName(line.productName));
+        return {
+          productId: product?.id || '',
+          productName: line.productName || product?.name || '',
+          description: line.description || '',
+          quantity: String(line.quantity || 1),
+          margin: String(line.margin ?? quote.margin ?? 30),
+          unitPrice: String(line.listUnitPrice ?? line.unitPrice ?? ''),
+          priceSource: line.priceSource || 'manual',
+        };
+      });
       setQuoteDraft({
+        customerId: quote.customerId || '',
         customer: quote.customer || '',
+        customerDocument: quote.customerDocument || '',
+        customerTradeName: quote.customerTradeName || '',
+        customerStreet: quote.customerStreet || '',
+        customerNumber: quote.customerNumber || '',
+        customerComplement: quote.customerComplement || '',
+        customerNeighborhood: quote.customerNeighborhood || '',
+        customerCity: quote.customerCity || '',
+        customerState: quote.customerState || '',
+        customerPostalCode: quote.customerPostalCode || '',
         customerEmail: quote.customerEmail || '',
-        productId: quote.productId || '',
-        quantity: String(quote.quantity || 1),
-        margin: String(quote.margin ?? 30),
-        unitPrice: String(quote.listUnitPrice ?? quote.unitPrice ?? ''),
+        customerPhone: quote.customerPhone || '',
+        customerParticularidades: quote.customerParticularidades || '',
+        items: items.length ? items : [emptyQuoteLine()],
         discountPercent: String(quote.discountPercent || 0),
+        includeDisplacement: Boolean(quote.includeDisplacement || Number(quote.displacement) > 0),
+        displacement: quote.displacement == null ? '' : String(quote.displacement),
+        includeInstallation: Boolean(quote.includeInstallation || Number(quote.installationCost) > 0),
+        installationCost: quote.installationCost == null ? '' : String(quote.installationCost),
         validityDays: String(quote.validityDays || 30),
         paymentMethod: ['Pix', 'Cartão', 'Boleto'].includes(quote.paymentMethod) ? quote.paymentMethod : 'Pix',
         installments: String(Math.min(12, Math.max(1, installments))),
+        sourceDocumentNumber: quote.sourceDocumentNumber || '',
+        sourceDocumentDate: quote.sourceDocumentDate || '',
       });
     } else {
       setQuoteDraft({
-        customer: '', customerEmail: '', productId: '', quantity: '1', margin: '30',
-        unitPrice: '', discountPercent: '0', validityDays: '30', paymentMethod: 'Pix', installments: '1',
+        customerId: '',
+        customer: '', customerDocument: '',
+        customerTradeName: '',
+        customerStreet: '', customerNumber: '', customerNeighborhood: '',
+        customerComplement: '',
+        customerCity: '', customerState: '', customerPostalCode: '',
+        customerEmail: '', customerPhone: '', customerParticularidades: '',
+        items: [emptyQuoteLine()], discountPercent: '0',
+        includeDisplacement: false, displacement: '',
+        includeInstallation: false, installationCost: '',
+        validityDays: '30', paymentMethod: 'Pix', installments: '1',
+        sourceDocumentNumber: '', sourceDocumentDate: '',
       });
     }
     setModal(true);
   }
 
   function updateQuoteDraft(field, value) {
-    setQuoteDraft((current) => {
-      if (field === 'productId' || field === 'margin') {
-        const productId = field === 'productId' ? value : current.productId;
-        const margin = field === 'margin' ? asNumber(value) : asNumber(current.margin);
-        const product = eligibleProducts.find((item) => item.id === productId);
-        const unitCost = product ? productCost(product, products, expenses, activeDreReport, materials) : 0;
+    setQuoteDraft((current) => ({ ...current, [field]: value }));
+  }
+
+  function selectQuoteCustomer(customerId) {
+    const customer = customers.find((item) => item.id === customerId);
+    setQuoteDraft((current) => ({
+      ...current,
+      customerId: customer?.id || '',
+      customer: customer?.razao_social || '',
+      customerDocument: customer?.cnpj || '',
+      customerTradeName: customer?.nome_fantasia || '',
+      customerStreet: customer?.logradouro || '',
+      customerNumber: customer?.numero || '',
+      customerComplement: customer?.complemento || '',
+      customerNeighborhood: customer?.bairro || '',
+      customerCity: customer?.municipio || '',
+      customerState: customer?.uf || '',
+      customerPostalCode: customer?.cep || '',
+      customerEmail: customer?.email || '',
+      customerPhone: customer?.telefone || '',
+      customerParticularidades: customer?.particularidades || '',
+    }));
+  }
+
+  function updateQuoteLine(index, field, value) {
+    setQuoteDraft((current) => ({
+      ...current,
+      items: current.items.map((line, lineIndex) => {
+        if (lineIndex !== index) return line;
+        if (field === 'productId') {
+          const product = eligibleProducts.find((item) => item.id === value);
+          const unitCost = product ? productCost(product, products, expenses, activeDreReport, materials) : 0;
+          const suggestedPrice = roundMoney(unitCost * (1 + asNumber(line.margin) / 100));
+          return {
+            ...line,
+            productId: value,
+            productName: product?.name || line.productName,
+            unitPrice: line.priceSource === 'document' ? line.unitPrice : product ? String(suggestedPrice) : '',
+            priceSource: line.priceSource === 'document' ? 'document' : 'suggested',
+          };
+        }
+        if (field === 'margin') {
+          const product = eligibleProducts.find((item) => item.id === line.productId);
+          const unitCost = product ? productCost(product, products, expenses, activeDreReport, materials) : 0;
+          return {
+            ...line,
+            margin: value,
+            unitPrice: line.priceSource === 'document' ? line.unitPrice
+              : product ? String(roundMoney(unitCost * (1 + asNumber(value) / 100))) : line.unitPrice,
+            priceSource: line.priceSource === 'document' ? 'document' : 'suggested',
+          };
+        }
         return {
-          ...current,
+          ...line,
           [field]: value,
-          unitPrice: product ? String(roundMoney(unitCost * (1 + margin / 100))) : '',
+          ...(field === 'unitPrice' ? { priceSource: 'manual' } : {}),
         };
-      }
-      return { ...current, [field]: value };
-    });
+      }),
+    }));
+  }
+
+  async function importQuoteFile(event) {
+    const input = event.currentTarget;
+    const file = input.files?.[0];
+    if (!file) return;
+    setQuoteImporting(true);
+    setQuoteImportError('');
+    try {
+      const importedQuote = await parseQuotePdf(file);
+      const importedCustomer = customers.find((customer) => (
+        normalizeProductName(customer.razao_social) === normalizeProductName(importedQuote.customer)
+        || normalizeProductName(customer.nome_fantasia) === normalizeProductName(importedQuote.customer)
+      ));
+      const items = importedQuote.items.map((line) => {
+        const product = eligibleProducts.find(
+          (item) => normalizeProductName(item.name) === normalizeProductName(line.productName),
+        );
+        const cost = product ? productCost(product, products, expenses, activeDreReport, materials) : 0;
+        const margin = cost > 0 ? roundMoney((line.unitPrice / cost - 1) * 100) : 30;
+        return {
+          productId: product?.id || '',
+          productName: product?.name || line.productName,
+          description: line.description,
+          quantity: String(line.quantity),
+          margin: String(margin),
+          unitPrice: String(line.unitPrice),
+          priceSource: 'document',
+        };
+      });
+      setQuoteDraft((current) => ({
+        ...current,
+        ...(importedCustomer ? {
+          customerId: importedCustomer.id,
+          customer: importedCustomer.razao_social,
+          customerDocument: importedCustomer.cnpj,
+          customerTradeName: importedCustomer.nome_fantasia || '',
+          customerStreet: importedCustomer.logradouro || '',
+          customerNumber: importedCustomer.numero || '',
+          customerComplement: importedCustomer.complemento || '',
+          customerNeighborhood: importedCustomer.bairro || '',
+          customerCity: importedCustomer.municipio || '',
+          customerState: importedCustomer.uf || '',
+          customerPostalCode: importedCustomer.cep || '',
+          customerEmail: importedCustomer.email || '',
+          customerPhone: importedCustomer.telefone || '',
+          customerParticularidades: importedCustomer.particularidades || '',
+        } : {}),
+        items: items.length ? items : [emptyQuoteLine()],
+        validityDays: importedQuote.validityDays ? String(importedQuote.validityDays) : current.validityDays,
+        sourceDocumentNumber: importedQuote.sourceDocumentNumber,
+        sourceDocumentDate: importedQuote.sourceDocumentDate,
+      }));
+    } catch (error) {
+      setQuoteImportError(userError(error));
+    } finally {
+      setQuoteImporting(false);
+      input.value = '';
+    }
   }
 
   async function saveQuote(event) {
     event.preventDefault();
     const data = new FormData(event.currentTarget);
-    const product = eligibleProducts.find((item) => item.id === data.get('productId'));
-    if (!product) return;
-
-    const quantity = asNumber(data.get('quantity'));
-    const margin = asNumber(data.get('margin'));
+    if (!quoteDraft.customer.trim() || (!quoteDraft.customerId && !revisionQuote)) {
+      await onRun(async () => { throw new Error('Selecione um cliente cadastrado para o orçamento.'); });
+      return;
+    }
+    const draftItems = quoteDraft.items || [];
+    if (!draftItems.length || draftItems.some((line) => !eligibleProducts.some((item) => item.id === line.productId))) {
+      await onRun(async () => { throw new Error('Selecione um produto cadastrado para cada item antes de salvar o orçamento.'); });
+      return;
+    }
+    if (draftItems.some((line) => !Number.isInteger(asNumber(line.quantity)) || asNumber(line.quantity) <= 0
+      || !Number.isFinite(Number(line.unitPrice)) || Number(line.unitPrice) < 0)) {
+      await onRun(async () => { throw new Error('Confira a quantidade e o preço de cada item do orçamento.'); });
+      return;
+    }
     const discountPercent = asNumber(data.get('discountPercent'));
     const validityDays = asNumber(data.get('validityDays'));
-    const unitCost = productCost(product, products, expenses, activeDreReport, materials);
-    const suggestedPrice = unitCost * (1 + margin / 100);
-    const customPrice = String(data.get('unitPrice') || '').trim();
-    const listUnitPrice = roundMoney(customPrice === '' ? suggestedPrice : asNumber(customPrice));
-    const unitPrice = roundMoney(listUnitPrice * (1 - discountPercent / 100));
-    const subtotal = roundMoney(quantity * listUnitPrice);
-    const total = roundMoney(quantity * unitPrice);
+    const displacementRaw = String(data.get('displacement') ?? '').trim();
+    const installationCostRaw = String(data.get('installationCost') ?? '').trim();
+    const displacement = quoteDraft.includeDisplacement ? Number(displacementRaw) : 0;
+    const installationCost = quoteDraft.includeInstallation ? Number(installationCostRaw) : 0;
+    if ((quoteDraft.includeDisplacement
+      && (!displacementRaw || !Number.isFinite(displacement) || displacement < 0))
+      || (quoteDraft.includeInstallation
+        && (!installationCostRaw || !Number.isFinite(installationCost) || installationCost < 0))) {
+      await onRun(async () => { throw new Error('Informe um custo válido para cada opção adicional marcada.'); });
+      return;
+    }
+    const items = draftItems.map((line) => {
+      const product = eligibleProducts.find((item) => item.id === line.productId);
+      const quantity = asNumber(line.quantity);
+      const margin = asNumber(line.margin);
+      const unitCost = productCost(product, products, expenses, activeDreReport, materials);
+      const suggestedUnitPrice = roundMoney(unitCost * (1 + margin / 100));
+      const listUnitPrice = roundMoney(line.unitPrice === '' ? suggestedUnitPrice : asNumber(line.unitPrice));
+      const unitPrice = roundMoney(listUnitPrice * (1 - discountPercent / 100));
+      const subtotal = roundMoney(quantity * listUnitPrice);
+      const total = roundMoney(quantity * unitPrice);
+      return {
+        productId: product.id,
+        productName: product.name,
+        description: String(line.description || '').trim(),
+        quantity,
+        unitCost,
+        listUnitPrice,
+        unitPrice,
+        margin,
+        discountPercent,
+        discountAmount: roundMoney(subtotal - total),
+        subtotal,
+        total,
+        suggestedUnitPrice,
+        priceSource: line.priceSource,
+      };
+    });
+    const firstItem = items[0];
+    const subtotal = roundMoney(items.reduce((sum, item) => sum + item.subtotal, 0));
+    const total = roundMoney(
+      items.reduce((sum, item) => sum + item.total, 0) + displacement + installationCost,
+    );
     const createdAt = new Date();
     const validUntilDate = new Date(createdAt);
     validUntilDate.setDate(validUntilDate.getDate() + validityDays);
     const paymentMethod = String(data.get('paymentMethod') || '');
     const installmentCount = paymentMethod === 'Pix' ? 1 : asNumber(data.get('installments'));
     const quote = {
-      customer: String(data.get('customer')).trim(),
-      customerEmail: String(data.get('customerEmail') || '').trim(),
-      productId: product.id,
-      productName: product.name,
-      quantity,
-      unitCost,
-      listUnitPrice,
-      unitPrice,
-      margin,
+      customerId: quoteDraft.customerId || '',
+      customer: quoteDraft.customer.trim(),
+      customerDocument: String(data.get('customerDocument') || '').trim(),
+      customerTradeName: quoteDraft.customerTradeName || '',
+      customerStreet: String(data.get('customerStreet') || '').trim(),
+      customerNumber: String(data.get('customerNumber') || '').trim(),
+      customerComplement: quoteDraft.customerComplement || '',
+      customerNeighborhood: String(data.get('customerNeighborhood') || '').trim(),
+      customerCity: String(data.get('customerCity') || '').trim(),
+      customerState: String(data.get('customerState') || '').trim().toUpperCase(),
+      customerPostalCode: String(data.get('customerPostalCode') || '').trim(),
+      customerEmail: quoteDraft.customerEmail || '',
+      customerPhone: quoteDraft.customerPhone || '',
+      customerParticularidades: quoteDraft.customerParticularidades || '',
+      items,
+      productId: firstItem.productId,
+      productName: firstItem.productName,
+      quantity: firstItem.quantity,
+      unitCost: firstItem.unitCost,
+      listUnitPrice: firstItem.listUnitPrice,
+      unitPrice: firstItem.unitPrice,
+      margin: firstItem.margin,
       discountPercent,
-      discountAmount: roundMoney(subtotal - total),
+      discountAmount: roundMoney(items.reduce((sum, item) => sum + item.discountAmount, 0)),
       subtotal,
       total,
-      suggestedUnitPrice: roundMoney(suggestedPrice),
+      includeDisplacement: quoteDraft.includeDisplacement,
+      displacement: roundMoney(displacement),
+      includeInstallation: quoteDraft.includeInstallation,
+      installationCost: roundMoney(installationCost),
+      suggestedUnitPrice: firstItem.suggestedUnitPrice,
+      sourceDocumentNumber: quoteDraft.sourceDocumentNumber || '',
+      sourceDocumentDate: quoteDraft.sourceDocumentDate || '',
       paymentMethod,
       installmentCount,
       paymentTerms: paymentMethod === 'Pix'
@@ -2082,23 +2708,24 @@ function QuotesPage({ products, materials = [], expenses, quotes, profiles, onRu
         : { revisionNumber: 1 }),
     };
     await onRun(async () => {
-      await addDoc(collection(db, 'quotes'), quote);
+      const quoteNumber = await nextQuoteNumber();
+      await addDoc(collection(db, 'quotes'), { ...quote, quoteNumber });
       setModal(false);
       setRevisionQuote(null);
     });
   }
 
   async function approveQuoteItem(quote) {
-    await onRun(() => approveQuote(
-      quote,
-      user.uid,
-      profile?.name || user.email,
-    ), undefined, {
+    await onRun(async () => {
+      const approval = await approveQuote(quote, user.uid, profile?.name || user.email);
+      onQuoteUpdated(approval.quote);
+      return approval;
+    }, undefined, {
       action: 'approve',
       entity: 'quote',
       entityId: quote.id,
       sourceScreen: 'orcamentos',
-      summary: `Aprovou o orçamento de ${quote.customer} para ${quote.productName}.`,
+      summary: `Aprovou o orçamento de ${quote.customer} para ${quoteLineItems(quote).map((item) => item.productName).join(', ')}.`,
     });
   }
 
@@ -2109,7 +2736,7 @@ function QuotesPage({ products, materials = [], expenses, quotes, profiles, onRu
       entity: 'quote',
       entityId: quote.id,
       sourceScreen: 'orcamentos',
-      summary: `Recusou o orçamento de ${quote.customer} para ${quote.productName}.`,
+      summary: `Recusou o orçamento de ${quote.customer} para ${quoteLineItems(quote).map((item) => item.productName).join(', ')}.`,
     });
   }
 
@@ -2120,7 +2747,7 @@ function QuotesPage({ products, materials = [], expenses, quotes, profiles, onRu
       entity: 'quote',
       entityId: quote.id,
       sourceScreen: 'orcamentos',
-      summary: `Excluiu o orçamento recusado de ${quote.customer} para ${quote.productName}.`,
+      summary: `Excluiu o orçamento recusado de ${quote.customer} para ${quoteLineItems(quote).map((item) => item.productName).join(', ')}.`,
     });
   }
 
@@ -2133,7 +2760,7 @@ function QuotesPage({ products, materials = [], expenses, quotes, profiles, onRu
       await onRun(async () => { throw new Error('Atenção! A quantidade selecionada é superior ao valor em estoque'); });
       return;
     }
-    if (Number(quote.unitPrice) < Number(quote.unitCost)) {
+    if (quoteLineItems(quote).some((item) => Number(item.unitPrice) < Number(item.unitCost))) {
       setBelowCostQuote(quote);
       return;
     }
@@ -2154,29 +2781,32 @@ function QuotesPage({ products, materials = [], expenses, quotes, profiles, onRu
     if (hasExceededStock(quote)) {
       return onRun(async () => { throw new Error('Atenção! A quantidade selecionada é superior ao valor em estoque'); });
     }
-    if (Number(quote.unitPrice) < Number(quote.unitCost) && justification.length < 10) {
+    if (quoteLineItems(quote).some((item) => Number(item.unitPrice) < Number(item.unitCost)) && justification.length < 10) {
       return onRun(async () => { throw new Error('Justificativa obrigatória: informe pelo menos 10 caracteres para liberar esta venda.'); });
     }
-    return onRun(() => finalizeQuoteSale(
-      quote,
-      justification,
-      user.uid,
-      profile?.name || user.email,
-    ), undefined, {
+    return onRun(async () => {
+      const result = await finalizeQuoteSale(
+        quote,
+        justification,
+        user.uid,
+        profile?.name || user.email,
+      );
+      onQuoteUpdated(result.quote);
+      return result;
+    }, undefined, {
       action: 'finalize',
       entity: 'quote',
       entityId: quote.id,
       sourceScreen: 'orcamentos',
-      summary: `Registrou a venda do orçamento de ${quote.customer} para ${quote.productName}.`,
+      summary: `Registrou a venda do orçamento de ${quote.customer} para ${quoteLineItems(quote).map((item) => item.productName).join(', ')}.`,
     });
   }
 
   function quoteSummary(quote) {
+    const items = quoteLineItems(quote);
     return [
       `Orçamento para ${quote.customer}`,
-      `Produto: ${quote.productName}`,
-      `Quantidade: ${quote.quantity}`,
-      `Preço unitário líquido: ${money(quote.unitPrice)}`,
+      ...items.map((item) => `${item.productName} · ${item.quantity} un. × ${money(item.unitPrice)}${item.description ? ` · ${item.description}` : ''}`),
       `Desconto: ${Number(quote.discountPercent) || 0}% (${money(quote.discountAmount)})`,
       `Total: ${money(quote.total)}`,
       `Forma de pagamento: ${quote.paymentMethod || 'A combinar'}`,
@@ -2243,7 +2873,7 @@ function QuotesPage({ products, materials = [], expenses, quotes, profiles, onRu
         entity: 'quote',
         entityId: outOfTermQuote.id,
         sourceScreen: 'orcamentos',
-        summary: `Cancelou fora do prazo o orçamento de ${outOfTermQuote.customer} (${outOfTermQuote.productName}): ${outOfTermReason.trim()}.`,
+        summary: `Cancelou fora do prazo o orçamento de ${outOfTermQuote.customer} (${quoteLineItems(outOfTermQuote).map((item) => item.productName).join(', ')}): ${outOfTermReason.trim()}.`,
       },
     );
     if (succeeded) {
@@ -2256,19 +2886,23 @@ function QuotesPage({ products, materials = [], expenses, quotes, profiles, onRu
     event.preventDefault();
     if (!exceptionalQuote) return;
     const succeeded = await onRun(
-      () => cancelQuoteExceptionally(
-        exceptionalQuote,
-        exceptionalReason,
-        user.uid,
-        profile?.name || user.email,
-      ),
+      async () => {
+        const cancellation = await cancelQuoteExceptionally(
+          exceptionalQuote,
+          exceptionalReason,
+          user.uid,
+          profile?.name || user.email,
+        );
+        onQuoteUpdated(cancellation.quote);
+        return cancellation;
+      },
       undefined,
       {
         action: 'cancel_exceptionally',
         entity: 'quote',
         entityId: exceptionalQuote.id,
         sourceScreen: 'orcamentos',
-        summary: `Cancelou excepcionalmente o orçamento de ${exceptionalQuote.customer} (${exceptionalQuote.productName}): ${exceptionalReason.trim()}.`,
+        summary: `Cancelou excepcionalmente o orçamento de ${exceptionalQuote.customer} (${quoteLineItems(exceptionalQuote).map((item) => item.productName).join(', ')}): ${exceptionalReason.trim()}.`,
       },
     );
     if (succeeded) {
@@ -2299,7 +2933,7 @@ function QuotesPage({ products, materials = [], expenses, quotes, profiles, onRu
     { title: 'Aprovados', icon: Check, tone: 'green', count: quotes.filter((quote) => inSummaryPeriod(quote.approvedAt)).length },
     { title: 'Recusados', icon: Ban, tone: 'red', count: quotes.filter((quote) => inSummaryPeriod(quote.rejectedAt)).length },
     { title: 'Vendidos', icon: ShoppingCart, tone: 'violet', count: quotes.filter((quote) => inSummaryPeriod(quote.soldAt)).length },
-    { title: 'Cancelados excepcionalmente', icon: CircleDollarSign, tone: 'amber', count: quotes.filter((quote) => quote.exceptionalCancelled && inSummaryPeriod(quote.exceptionalCancelledAt || quote.createdAt)).length },
+    { title: 'Cancelados excepcionalmente', icon: CircleDollarSign, tone: 'amber', count: quotes.filter((quote) => (quote.exceptionalCancelled || quote.status === 'exceptionally_cancelled') && inSummaryPeriod(quote.exceptionalCancelledAt || quote.createdAt)).length },
   ];
   const sortedQuotes = quotes.slice().sort((a, b) => timeValue(b.createdAt) - timeValue(a.createdAt));
   const filteredQuotes = sortedQuotes.filter((quote) => {
@@ -2307,9 +2941,9 @@ function QuotesPage({ products, materials = [], expenses, quotes, profiles, onRu
     const quoteDate = dateFilterValue(quote.createdAt);
     const dateMatches = (!quoteDateFrom || (quoteDate && quoteDate >= quoteDateFrom))
       && (!quoteDateTo || (quoteDate && quoteDate <= quoteDateTo));
-    const isCancelled = Boolean(quote.exceptionalCancelled || quote.outOfTermCancelled);
+    const isCancelled = Boolean(quote.exceptionalCancelled || quote.status === 'exceptionally_cancelled' || quote.outOfTermCancelled);
     const expired = isQuoteExpired(quote) && quote.status !== 'effective' && !isCancelled;
-    const quoteStatus = quote.exceptionalCancelled ? 'exceptional'
+    const quoteStatus = quote.exceptionalCancelled || quote.status === 'exceptionally_cancelled' ? 'exceptional'
       : quote.outOfTermCancelled ? 'out-of-term'
         : quote.status === 'effective' ? 'sold'
           : quote.status === 'rejected' ? 'rejected'
@@ -2318,13 +2952,25 @@ function QuotesPage({ products, materials = [], expenses, quotes, profiles, onRu
                 : quote.status === 'pending' ? 'pending' : 'open';
     return customerMatches && dateMatches && (!statusFilter || quoteStatus === statusFilter);
   });
-  const draftProduct = eligibleProducts.find((item) => item.id === quoteDraft.productId);
-  const draftExceedsStock = Boolean(
-    draftProduct && (asNumber(quoteDraft.quantity) > (Number(draftProduct.stock) || 0)),
-  );
-  const suggestedUnitPrice = draftProduct
-    ? roundMoney(productCost(draftProduct, products, expenses, activeDreReport, materials) * (1 + asNumber(quoteDraft.margin) / 100))
-    : 0;
+  const draftRequirements = new Map();
+  for (const line of quoteDraft.items || []) {
+    const product = eligibleProducts.find((item) => item.id === line.productId);
+    if (product) draftRequirements.set(product.id, (draftRequirements.get(product.id) || 0) + asNumber(line.quantity));
+  }
+  const draftExceedsStock = Array.from(draftRequirements.entries()).some(([productId, quantity]) => {
+    const product = eligibleProducts.find((item) => item.id === productId);
+    return quantity > (Number(product?.stock) || 0);
+  });
+  const draftBelowCostItems = (quoteDraft.items || []).filter((line) => {
+    const product = eligibleProducts.find((item) => item.id === line.productId);
+    const cost = product ? productCost(product, products, expenses, activeDreReport, materials) : 0;
+    return product && asNumber(line.unitPrice) * (1 - asNumber(quoteDraft.discountPercent) / 100) < cost;
+  });
+  const draftTotal = roundMoney((quoteDraft.items || []).reduce((sum, line) => (
+    sum + asNumber(line.quantity) * asNumber(line.unitPrice) * (1 - asNumber(quoteDraft.discountPercent) / 100)
+  ), 0)
+    + (quoteDraft.includeDisplacement ? asNumber(quoteDraft.displacement) : 0)
+    + (quoteDraft.includeInstallation ? asNumber(quoteDraft.installationCost) : 0));
   return <>
     <div className="action-row"><div><h2>Simulação e acompanhamento</h2><p className="muted">Crie, aprove e registre a venda de orçamentos dentro do prazo de validade.</p></div><button className="primary-button" onClick={() => openQuoteForm()}><Plus size={17} /> Novo orçamento</button></div>
     <section className="panel quote-summary">
@@ -2343,11 +2989,13 @@ function QuotesPage({ products, materials = [], expenses, quotes, profiles, onRu
         <Field label="Status / ações"><select value={statusFilter} onChange={(event) => setStatusFilter(event.currentTarget.value)}><option value="">Todos os status</option><option value="pending">Pendente</option><option value="approved">Aprovado</option><option value="rejected">Recusado</option><option value="sold">Venda registrada</option><option value="exceptional">Cancelado excepcionalmente</option><option value="out-of-term">Cancelado fora do prazo</option><option value="expired">Vencido</option><option value="open">Em aberto</option></select></Field>
       </div>
     </section>
-    <div className="quote-info"><Tag size={18} /><span>O preço sugerido considera custo + margem e pode ser editado. Pix é à vista; Cartão e Boleto permitem até 12 parcelas. O desconto é aplicado ao preço unitário e ao total. Se o valor líquido ficar abaixo do custo, será necessária uma justificativa ao registrar a venda.</span></div>
+    <div className="quote-info"><Tag size={18} /><span>O preço sugerido considera custo + margem e pode ser editado. Pix é à vista; Cartão e Boleto permitem até 12 parcelas. O desconto é aplicado aos produtos; deslocamento e instalação são somados sem desconto. Se o valor líquido ficar abaixo do custo, será necessária uma justificativa ao registrar a venda.</span></div>
     <section className="quote-cards" aria-label="Orçamentos">
       {filteredQuotes.map((quote) => {
         const isOutOfTermCancelled = Boolean(quote.outOfTermCancelled);
-        const isExceptionallyCancelled = Boolean(quote.exceptionalCancelled);
+        const isExceptionallyCancelled = Boolean(
+          quote.exceptionalCancelled || quote.status === 'exceptionally_cancelled',
+        );
         const isCancelled = isOutOfTermCancelled || isExceptionallyCancelled;
         const expired = isQuoteExpired(quote) && quote.status !== 'effective' && !isCancelled;
         const exceedsStock = hasExceededStock(quote);
@@ -2356,7 +3004,9 @@ function QuotesPage({ products, materials = [], expenses, quotes, profiles, onRu
           && ['approved', 'effective'].includes(quote.status);
         const canCancelExceptionally = !isCancelled
           && ['approved', 'effective'].includes(quote.status);
-        const listUnitPrice = Number(quote.listUnitPrice ?? quote.unitPrice);
+        const quoteItems = quoteLineItems(quote);
+        const belowCostItems = quoteItems.filter((item) => Number(item.unitPrice) < Number(item.unitCost));
+        const totalQuantity = quoteItems.reduce((sum, item) => sum + (Number(item.quantity) || 0), 0);
         const statusLabel = isExceptionallyCancelled ? 'Cancelado excepcionalmente'
           : isOutOfTermCancelled ? 'Cancelado fora do prazo'
             : quote.status === 'effective' ? 'Venda registrada'
@@ -2368,13 +3018,14 @@ function QuotesPage({ products, materials = [], expenses, quotes, profiles, onRu
           : quote.status === 'effective' ? 'complete'
             : quote.status === 'approved' ? 'approved' : 'pending';
         const statusReason = quote.exceptionalCancelReason || quote.outOfTermCancelReason;
+        const quoteDisplayItems = quoteDisplayLineItems(quote);
         return <article className="quote-card" key={quote.id}>
           <header className="quote-card-header">
             <div className="quote-card-customer">
               <span className="quote-card-label">Cliente</span>
               <strong>{quote.customer}</strong>
               {Number(quote.revisionNumber) > 1 && <small>Revisão {quote.revisionNumber}</small>}
-              {quote.customerEmail && <small>{quote.customerEmail}</small>}
+              {quote.customerDocument && <small>CPF/CNPJ: {quote.customerDocument}</small>}
             </div>
             <div className="quote-card-status">
               <span className="quote-card-label">Status</span>
@@ -2389,8 +3040,11 @@ function QuotesPage({ products, materials = [], expenses, quotes, profiles, onRu
           </header>
           <div className="quote-card-details">
             <div className="quote-card-detail">
-              <span>Produto</span>
-              <strong>{quote.productName}</strong>
+              <span>Itens do orçamento ({quoteDisplayItems.length})</span>
+              {quoteDisplayItems.map((item, index) => <div className="quote-card-line" key={`${item.productId || item.productName}-${index}`}>
+                <strong>{item.productName || 'Produto'}</strong>
+                <small>{item.isAdditionalCost ? `${item.description} · ${money(item.unitPrice)}` : `${item.quantity} un. · ${money(item.unitPrice)} / un.${item.description ? ` · ${item.description}` : ''}`}</small>
+              </div>)}
             </div>
             <div className="quote-card-detail">
               <span>Datas</span>
@@ -2399,16 +3053,14 @@ function QuotesPage({ products, materials = [], expenses, quotes, profiles, onRu
             </div>
             <div className="quote-card-detail">
               <span>Quantidade e pagamento</span>
-              <p><small>Quantidade</small><strong>{quote.quantity}</strong></p>
+              <p><small>Quantidade total</small><strong>{totalQuantity}</strong></p>
               <p><small>{quote.paymentMethod || 'Pagamento'}</small><strong>{quote.paymentTerms || '—'}</strong></p>
             </div>
             <div className="quote-card-detail">
-              <span>Valores unitários e desconto</span>
-              <p><small>Custo unitário</small><strong>{money(quote.unitCost)}</strong></p>
-              <p><small>Preço unitário líquido</small><strong>{money(quote.unitPrice)}</strong></p>
-              {listUnitPrice !== Number(quote.unitPrice) && <small>Antes do desconto: {money(listUnitPrice)}</small>}
+              <span>Custos e desconto</span>
+              {quoteItems.map((item, index) => <p key={`${item.productId || item.productName}-cost-${index}`}><small>{item.productName}</small><strong>{money(item.unitCost)} custo · {money(item.unitPrice)} preço</strong></p>)}
               <p><small>Desconto</small><strong>{Number(quote.discountPercent) || 0}% · {money(quote.discountAmount)}</strong></p>
-              {Number(quote.unitPrice) < Number(quote.unitCost) && <small className="warning-text">Preço abaixo do custo</small>}
+              {belowCostItems.length > 0 && <small className="warning-text">Preço abaixo do custo: {belowCostItems.map((item) => item.productName).join(', ')}</small>}
             </div>
           </div>
           {exceedsStock && quote.status !== 'effective' && !isCancelled && (
@@ -2420,7 +3072,7 @@ function QuotesPage({ products, materials = [], expenses, quotes, profiles, onRu
             </div>}
             <div className="quote-card-footer-group quote-card-management" aria-label="Ações de gestão">
             {quote.status === 'pending' && <button type="button" className="secondary-button quote-preview-button" title="Visualizar em tela" aria-label="Visualizar em tela" onClick={() => setPreviewQuote(quote)}><Monitor size={15} /></button>}
-            {['approved', 'effective'].includes(quote.status) && <button type="button" className="secondary-button" onClick={() => exportQuotePdf(quote, profiles, onRun)}><Download size={14} /> Exportar PDF</button>}
+            {!isExceptionallyCancelled && ['approved', 'effective'].includes(quote.status) && <button type="button" className="secondary-button" onClick={() => exportQuotePdf(quote, onRun)}><Download size={14} /> Exportar PDF</button>}
             {!isCancelled && !expired && quote.status === 'pending' && <button type="button" className="small-primary" onClick={() => approveQuoteItem(quote)}>Aprovar orçamento</button>}
             {!isCancelled && quote.status === 'pending' && <button type="button" className="secondary-button quote-reject-button" onClick={() => rejectQuoteItem(quote)}><Ban size={14} /> Recusar orçamento</button>}
             {!isCancelled && !expired && quote.status === 'approved' && <button type="button" className="small-primary" disabled={exceedsStock} onClick={() => concludeQuote(quote)}>Registrar venda</button>}
@@ -2433,31 +3085,96 @@ function QuotesPage({ products, materials = [], expenses, quotes, profiles, onRu
       })}
       {!filteredQuotes.length && <div className="panel empty-state"><FileText size={26} /><p>{quotes.length ? 'Nenhum orçamento corresponde aos filtros.' : 'Nenhum orçamento criado.'}</p></div>}
     </section>
-    {outOfTermQuote && <Modal title="Cancelar orçamento fora do prazo" onClose={() => { setOutOfTermQuote(null); setOutOfTermReason(''); }}><form className="modal-form" onSubmit={confirmOutOfTermCancel}><div className="cost-note"><Ban size={18} /><p><strong>{outOfTermQuote.customer}</strong> · {outOfTermQuote.productName} · vencido em {dateOnlyLabel(outOfTermQuote.validUntil)}. Após confirmar, o orçamento não poderá ser editado.</p></div><Field label="Justificativa obrigatória (mínimo 10 caracteres)"><textarea name="justification" required minLength="10" rows="4" value={outOfTermReason} onChange={(event) => setOutOfTermReason(event.currentTarget.value)} placeholder="Informe o motivo do cancelamento fora do prazo…" autoFocus /></Field><div className="modal-actions"><button type="button" className="secondary-button" onClick={() => { setOutOfTermQuote(null); setOutOfTermReason(''); }}>Voltar</button><button className="primary-button" disabled={outOfTermReason.trim().length < 10}><Ban size={15} /> Confirmar cancelamento</button></div></form></Modal>}
-    {exceptionalQuote && <Modal title="Cancelamento excepcional do orçamento" onClose={() => { setExceptionalQuote(null); setExceptionalReason(''); }}><form className="modal-form" onSubmit={confirmExceptionalCancel}><div className="cost-note"><Ban size={18} /><p><strong>{exceptionalQuote.customer}</strong> · {exceptionalQuote.productName}. Este orçamento já foi aprovado ou teve a venda registrada. O cancelamento não poderá ser desfeito.</p></div><Field label="Justificativa obrigatória (mínimo 10 caracteres)"><textarea name="justification" required minLength="10" rows="4" value={exceptionalReason} onChange={(event) => setExceptionalReason(event.currentTarget.value)} placeholder="Informe o motivo do cancelamento excepcional…" autoFocus /></Field><div className="modal-actions"><button type="button" className="secondary-button" onClick={() => { setExceptionalQuote(null); setExceptionalReason(''); }}>Voltar</button><button className="primary-button" disabled={exceptionalReason.trim().length < 10}><Ban size={15} /> Confirmar cancelamento</button></div></form></Modal>}
-    {belowCostQuote && <Modal title="Autorizar venda abaixo do custo" onClose={() => setBelowCostQuote(null)}><form className="modal-form" onSubmit={authorizeBelowCost}><div className="cost-note"><ShieldCheck size={18} /><p><strong>{belowCostQuote.productName}</strong> será vendido por {money(belowCostQuote.unitPrice)} por unidade, abaixo do custo de {money(belowCostQuote.unitCost)}. Registre a justificativa para liberar a venda.</p></div><Field label="Justificativa (mínimo 10 caracteres)"><textarea name="justification" required minLength="10" rows="4" autoFocus /></Field><div className="modal-actions"><button type="button" className="secondary-button" onClick={() => setBelowCostQuote(null)}>Cancelar</button><button className="primary-button"><ShieldCheck size={16} /> Registrar venda</button></div></form></Modal>}
+    {outOfTermQuote && <Modal title="Cancelar orçamento fora do prazo" onClose={() => { setOutOfTermQuote(null); setOutOfTermReason(''); }}><form className="modal-form" onSubmit={confirmOutOfTermCancel}><div className="cost-note"><Ban size={18} /><p><strong>{outOfTermQuote.customer}</strong> · {quoteLineItems(outOfTermQuote).map((item) => item.productName).join(', ')} · vencido em {dateOnlyLabel(outOfTermQuote.validUntil)}. Após confirmar, o orçamento não poderá ser editado.</p></div><Field label="Justificativa obrigatória (mínimo 10 caracteres)"><textarea name="justification" required minLength="10" rows="4" value={outOfTermReason} onChange={(event) => setOutOfTermReason(event.currentTarget.value)} placeholder="Informe o motivo do cancelamento fora do prazo…" autoFocus /></Field><div className="modal-actions"><button type="button" className="secondary-button" onClick={() => { setOutOfTermQuote(null); setOutOfTermReason(''); }}>Voltar</button><button className="primary-button" disabled={outOfTermReason.trim().length < 10}><Ban size={15} /> Confirmar cancelamento</button></div></form></Modal>}
+    {exceptionalQuote && <Modal title="Cancelamento excepcional do orçamento" onClose={() => { setExceptionalQuote(null); setExceptionalReason(''); }}><form className="modal-form" onSubmit={confirmExceptionalCancel}><div className="cost-note"><Ban size={18} /><p><strong>{exceptionalQuote.customer}</strong> · {quoteLineItems(exceptionalQuote).map((item) => item.productName).join(', ')}. Este orçamento já foi aprovado ou teve a venda registrada. O cancelamento não poderá ser desfeito.</p></div><Field label="Justificativa obrigatória (mínimo 10 caracteres)"><textarea name="justification" required minLength="10" rows="4" value={exceptionalReason} onChange={(event) => setExceptionalReason(event.currentTarget.value)} placeholder="Informe o motivo do cancelamento excepcional…" autoFocus /></Field><div className="modal-actions"><button type="button" className="secondary-button" onClick={() => { setExceptionalQuote(null); setExceptionalReason(''); }}>Voltar</button><button className="primary-button" disabled={exceptionalReason.trim().length < 10}><Ban size={15} /> Confirmar cancelamento</button></div></form></Modal>}
+    {belowCostQuote && <Modal title="Autorizar venda abaixo do custo" onClose={() => setBelowCostQuote(null)}><form className="modal-form" onSubmit={authorizeBelowCost}><div className="cost-note"><ShieldCheck size={18} /><p>{quoteLineItems(belowCostQuote).filter((item) => Number(item.unitPrice) < Number(item.unitCost)).map((item) => `${item.productName}: ${money(item.unitPrice)} / un. (custo ${money(item.unitCost)})`).join('; ')}. Registre a justificativa para liberar a venda.</p></div><Field label="Justificativa (mínimo 10 caracteres)"><textarea name="justification" required minLength="10" rows="4" autoFocus /></Field><div className="modal-actions"><button type="button" className="secondary-button" onClick={() => setBelowCostQuote(null)}>Cancelar</button><button className="primary-button"><ShieldCheck size={16} /> Registrar venda</button></div></form></Modal>}
     {shareQuote && <Modal title="Compartilhar orçamento pelo chat" onClose={() => !sharing && setShareQuote(null)} closeDisabled={sharing}><form className="modal-form" onSubmit={shareQuoteByChat}>
       {shareError && <p className="error-text" role="alert">{shareError}</p>}
       <Field label="Membro da equipe"><select required value={shareRecipientId} onChange={(event) => setShareRecipientId(event.currentTarget.value)} disabled={contactsLoading || !shareContacts.length}><option value="">{contactsLoading ? 'Carregando membros…' : 'Selecione quem receberá'}</option>{shareContacts.map((person) => <option key={person.id} value={person.id}>{person.name}</option>)}</select></Field>
       <Field label="Resumo da mensagem"><textarea value={shareText} onChange={(event) => setShareText(event.currentTarget.value)} required maxLength="2000" rows="8" /></Field>
       <div className="modal-actions"><button type="button" className="secondary-button" onClick={() => setShareQuote(null)} disabled={sharing}>Cancelar</button><button className="primary-button" disabled={sharing || contactsLoading || !shareRecipientId || !shareText.trim()}><Send size={16} />{sharing ? 'Enviando…' : 'Enviar pelo chat'}</button></div>
     </form></Modal>}
-    {previewQuote && <Modal title="Visualizar orçamento" onClose={() => setPreviewQuote(null)} className="quote-preview-modal"><QuotePreview quote={previewQuote} pending={previewQuote.status === 'pending'} /></Modal>}
-    {modal && <Modal title={revisionQuote ? 'Revisar orçamento' : 'Criar orçamento'} onClose={() => setModal(false)}><form className="modal-form" onSubmit={saveQuote}>
+    {previewQuote && <Modal title="Visualizar orçamento" onClose={() => setPreviewQuote(null)} className="quote-preview-modal" hideCloseButton={false}><QuotePreview quote={previewQuote} pending={previewQuote.status === 'pending'} /></Modal>}
+    {modal && <Modal title={revisionQuote ? 'Revisar orçamento' : 'Criar orçamento'} onClose={() => !quoteImporting && setModal(false)} closeDisabled={quoteImporting}><form className="modal-form" onSubmit={saveQuote}>
       {revisionQuote && <div className="quote-info"><RotateCcw size={17} /><span>Será criada uma nova versão pendente. O orçamento recusado continuará preservado no histórico.</span></div>}
-      <Field label="Cliente"><input name="customer" value={quoteDraft.customer} onChange={(event) => updateQuoteDraft('customer', event.currentTarget.value)} required placeholder="Nome do cliente" /></Field>
-      <Field label="E-mail do cliente (opcional)"><input name="customerEmail" type="email" value={quoteDraft.customerEmail} onChange={(event) => updateQuoteDraft('customerEmail', event.currentTarget.value)} placeholder="cliente@empresa.com" /></Field>
-      <Field label="Produto"><select name="productId" required value={quoteDraft.productId} onChange={(event) => updateQuoteDraft('productId', event.currentTarget.value)}><option value="" disabled>Selecione um produto</option>{eligibleProducts.map((item) => <option value={item.id} key={item.id}>{item.name} · custo {money(productCost(item, products, expenses, activeDreReport, materials))} · estoque {item.stock}</option>)}</select></Field>
-      <div className="field-grid"><Field label="Quantidade"><input name="quantity" type="number" min="1" step="1" required value={quoteDraft.quantity} onChange={(event) => updateQuoteDraft('quantity', event.currentTarget.value)} /></Field><Field label="Margem desejada (%)"><input name="margin" type="number" min="0" step="0.1" value={quoteDraft.margin} onChange={(event) => updateQuoteDraft('margin', event.currentTarget.value)} /></Field></div>
-      {draftExceedsStock && (
-        <p className="warning-text" role="alert">Atenção! A quantidade selecionada é superior ao valor em estoque</p>
-      )}
-      <Field label="Preço unitário antes do desconto (R$)"><input name="unitPrice" type="number" min="0" step="0.01" required value={quoteDraft.unitPrice} onChange={(event) => updateQuoteDraft('unitPrice', event.currentTarget.value)} /></Field>
-      <p className="muted">Preço sugerido (custo + margem): <strong>{money(suggestedUnitPrice)}</strong> <button type="button" className="text-button" onClick={() => updateQuoteDraft('unitPrice', String(suggestedUnitPrice))}>Usar preço sugerido</button></p>
-      <div className="field-grid"><Field label="Desconto (%)"><input name="discountPercent" type="number" min="0" max="100" step="0.1" value={quoteDraft.discountPercent} onChange={(event) => updateQuoteDraft('discountPercent', event.currentTarget.value)} /></Field><Field label="Validade"><select name="validityDays" value={quoteDraft.validityDays} onChange={(event) => updateQuoteDraft('validityDays', event.currentTarget.value)}><option value="7">7 dias</option><option value="15">15 dias</option><option value="30">30 dias</option><option value="60">60 dias</option></select></Field></div>
+      {!revisionQuote && <div className="quote-import-actions">
+        <input ref={quoteFileInput} type="file" accept=".pdf,application/pdf" hidden onChange={importQuoteFile} />
+        <button type="button" className="secondary-button" disabled={quoteImporting} onClick={() => quoteFileInput.current?.click()}><Upload size={15} />{quoteImporting ? 'Lendo PDF…' : 'Importar orçamento em PDF'}</button>
+        <span>PDF pesquisável, até 10 MB</span>
+      </div>}
+      {quoteImportError && <p className="error-text" role="alert">{quoteImportError}</p>}
+      {quoteDraft.sourceDocumentNumber && <div className="quote-info"><FileText size={17} /><span>Documento importado: {quoteDraft.sourceDocumentNumber}{quoteDraft.sourceDocumentDate ? ` · ${quoteDraft.sourceDocumentDate}` : ''}. Confira os dados, selecione o cliente correspondente no cadastro e revise os produtos.</span></div>}
+      <Field label="Cliente cadastrado">
+        <select required value={quoteCustomerSelectValue} onChange={(event) => {
+          const nextCustomerId = event.currentTarget.value;
+          if (nextCustomerId === '__snapshot__') return;
+          if (customers.some((customer) => customer.id === nextCustomerId) || !nextCustomerId) {
+            selectQuoteCustomer(nextCustomerId);
+          }
+        }}>
+          <option value="">Selecione um cliente</option>
+          {unavailableQuoteCustomer && <option value={quoteCustomerSelectValue}>{quoteDraft.customer} (dados desta versão)</option>}
+          {customers.map((customer) => <option value={customer.id} key={customer.id}>{customer.razao_social}{customer.nome_fantasia ? ` · ${customer.nome_fantasia}` : ''} · {customer.cnpj}</option>)}
+        </select>
+      </Field>
+      {quoteDraft.customer && <div className="quote-selected-client">
+        <div><strong>{quoteDraft.customer}</strong>{quoteDraft.customerTradeName && <small>{quoteDraft.customerTradeName}</small>}</div>
+        <span>{quoteDraft.customerDocument || 'CNPJ não informado'}</span>
+        <small>{[quoteDraft.customerStreet, quoteDraft.customerNumber, quoteDraft.customerComplement, quoteDraft.customerNeighborhood, quoteDraft.customerCity, quoteDraft.customerState, quoteDraft.customerPostalCode].filter(Boolean).join(', ') || 'Endereço não informado'}</small>
+        <small>{[quoteDraft.customerPhone, quoteDraft.customerEmail].filter(Boolean).join(' · ') || 'Telefone e e-mail não informados'}</small>
+      </div>}
+      {quoteDraft.customerParticularidades && <div className="quote-client-particularities"><strong>Particularidades do Cliente</strong><p>{quoteDraft.customerParticularidades}</p></div>}
+      {!customers.length && !quoteDraft.customer && <div className="quote-info"><Building2 size={17} /><span>Nenhum cliente cadastrado ainda. <button type="button" className="text-button" onClick={() => onNavigate?.('clientes')}>Abrir Cadastro de Clientes</button></span></div>}
+      <Field label="CPF/CNPJ do cliente (opcional)"><input name="customerDocument" type="text" inputMode="numeric" maxLength={18} value={quoteDraft.customerDocument} onChange={(event) => updateQuoteDraft('customerDocument', event.currentTarget.value)} placeholder="000.000.000-00 ou 00.000.000/0000-00" /></Field>
+      <div className="field-grid">
+        <Field label="Logradouro (opcional)"><input name="customerStreet" value={quoteDraft.customerStreet} onChange={(event) => updateQuoteDraft('customerStreet', event.currentTarget.value)} maxLength={120} /></Field>
+        <Field label="Número (opcional)"><input name="customerNumber" value={quoteDraft.customerNumber} onChange={(event) => updateQuoteDraft('customerNumber', event.currentTarget.value)} maxLength={20} /></Field>
+      </div>
+      <Field label="Complemento (opcional)"><input name="customerComplement" value={quoteDraft.customerComplement} onChange={(event) => updateQuoteDraft('customerComplement', event.currentTarget.value)} maxLength={120} /></Field>
+      <div className="field-grid">
+        <Field label="Bairro (opcional)"><input name="customerNeighborhood" value={quoteDraft.customerNeighborhood} onChange={(event) => updateQuoteDraft('customerNeighborhood', event.currentTarget.value)} maxLength={80} /></Field>
+        <Field label="Cidade (opcional)"><input name="customerCity" value={quoteDraft.customerCity} onChange={(event) => updateQuoteDraft('customerCity', event.currentTarget.value)} maxLength={80} /></Field>
+      </div>
+      <div className="field-grid">
+        <Field label="UF (opcional)"><input name="customerState" value={quoteDraft.customerState} onChange={(event) => updateQuoteDraft('customerState', event.currentTarget.value)} maxLength={2} /></Field>
+        <Field label="CEP (opcional)"><input name="customerPostalCode" value={quoteDraft.customerPostalCode} onChange={(event) => updateQuoteDraft('customerPostalCode', event.currentTarget.value)} maxLength={9} inputMode="numeric" placeholder="00000-000" /></Field>
+      </div>
+      <div className="quote-line-editors">
+        {(quoteDraft.items || []).map((line, index) => {
+          const product = eligibleProducts.find((item) => item.id === line.productId);
+          const unitCost = product ? productCost(product, products, expenses, activeDreReport, materials) : 0;
+          const suggestedPrice = product ? roundMoney(unitCost * (1 + asNumber(line.margin) / 100)) : 0;
+          return <section className="quote-line-editor" key={`quote-line-${index}`}>
+            <div className="quote-line-heading"><strong>Item {index + 1}</strong>{quoteDraft.items.length > 1 && <button type="button" className="text-button" onClick={() => setQuoteDraft((current) => ({ ...current, items: current.items.filter((_, itemIndex) => itemIndex !== index) }))}>Remover item</button>}</div>
+            <Field label="Produto cadastrado"><select required value={line.productId} onChange={(event) => updateQuoteLine(index, 'productId', event.currentTarget.value)}><option value="" disabled>{line.productName ? `Selecione um produto para "${line.productName}"` : 'Selecione um produto'}</option>{eligibleProducts.map((item) => <option value={item.id} key={item.id}>{item.name} · custo {money(productCost(item, products, expenses, activeDreReport, materials))} · estoque {item.stock}</option>)}</select></Field>
+            <div className="field-grid">
+              <Field label="Quantidade"><input type="number" min="1" step="1" required value={line.quantity} onChange={(event) => updateQuoteLine(index, 'quantity', event.currentTarget.value)} /></Field>
+              <Field label="Margem desejada (%)"><input type="number" min="-100" step="0.1" value={line.margin} onChange={(event) => updateQuoteLine(index, 'margin', event.currentTarget.value)} /></Field>
+            </div>
+            <Field label="Preço unitário antes do desconto (R$)"><input type="number" min="0" step="0.01" required value={line.unitPrice} onChange={(event) => updateQuoteLine(index, 'unitPrice', event.currentTarget.value)} /></Field>
+            {product && <p className="muted">Preço sugerido (custo + margem): <strong>{money(suggestedPrice)}</strong> <button type="button" className="text-button" onClick={() => updateQuoteLine(index, 'unitPrice', String(suggestedPrice))}>Usar preço sugerido</button></p>}
+            <Field label="Descrição do item (opcional)"><textarea rows="2" value={line.description} onChange={(event) => updateQuoteLine(index, 'description', event.currentTarget.value)} placeholder="Detalhes do serviço ou produto" /></Field>
+          </section>;
+        })}
+      </div>
+      <button type="button" className="secondary-button quote-add-line" onClick={() => setQuoteDraft((current) => ({ ...current, items: [...current.items, emptyQuoteLine()] }))}><Plus size={15} /> Adicionar item</button>
+      <div className="field-grid">
+        <div>
+          <label className="check-label"><input type="checkbox" checked={quoteDraft.includeDisplacement} onChange={(event) => updateQuoteDraft('includeDisplacement', event.currentTarget.checked)} /> Incluir custo do deslocamento</label>
+          <Field label="Custo do deslocamento (R$)"><input name="displacement" type="number" min="0" step="0.01" value={quoteDraft.displacement} onChange={(event) => updateQuoteDraft('displacement', event.currentTarget.value)} disabled={!quoteDraft.includeDisplacement} required={quoteDraft.includeDisplacement} /></Field>
+        </div>
+        <div>
+          <label className="check-label"><input type="checkbox" checked={quoteDraft.includeInstallation} onChange={(event) => updateQuoteDraft('includeInstallation', event.currentTarget.checked)} /> Incluir custo da instalação</label>
+          <Field label="Custo da instalação (R$)"><input name="installationCost" type="number" min="0" step="0.01" value={quoteDraft.installationCost} onChange={(event) => updateQuoteDraft('installationCost', event.currentTarget.value)} disabled={!quoteDraft.includeInstallation} required={quoteDraft.includeInstallation} /></Field>
+        </div>
+      </div>
+      {draftExceedsStock && <p className="warning-text" role="alert">Atenção! A quantidade total selecionada supera o estoque de um ou mais produtos.</p>}
+      {draftBelowCostItems.length > 0 && <p className="warning-text" role="status">Abaixo do custo: {draftBelowCostItems.map((item) => item.productName).join(', ')}. Será necessária justificativa para registrar a venda.</p>}
+      <div className="quote-draft-total"><span>Total do orçamento</span><strong>{money(draftTotal)}</strong></div>
+      <div className="field-grid"><Field label="Desconto (%)"><input name="discountPercent" type="number" min="0" max="100" step="0.1" value={quoteDraft.discountPercent} onChange={(event) => updateQuoteDraft('discountPercent', event.currentTarget.value)} /></Field><Field label="Validade"><select name="validityDays" value={quoteDraft.validityDays} onChange={(event) => updateQuoteDraft('validityDays', event.currentTarget.value)}>{!['7', '15', '30', '60'].includes(quoteDraft.validityDays) && <option value={quoteDraft.validityDays}>{quoteDraft.validityDays} dias</option>}<option value="7">7 dias</option><option value="15">15 dias</option><option value="30">30 dias</option><option value="60">60 dias</option></select></Field></div>
       <div className="quote-payment-fields"><Field label="Forma de pagamento"><select name="paymentMethod" value={quoteDraft.paymentMethod} onChange={(event) => updateQuoteDraft('paymentMethod', event.currentTarget.value)}><option value="Pix">Pix</option><option value="Cartão">Cartão</option><option value="Boleto">Boleto</option></select></Field>{quoteDraft.paymentMethod === 'Pix' ? <Field label="Condição de pagamento"><input value="À vista" readOnly /></Field> : <Field label="Condição de pagamento"><select name="installments" value={quoteDraft.installments} onChange={(event) => updateQuoteDraft('installments', event.currentTarget.value)}>{Array.from({ length: 12 }, (_, index) => index + 1).map((count) => <option key={count} value={count}>{count} {count === 1 ? 'parcela' : 'parcelas'}</option>)}</select></Field>}</div>
-      <div className="cost-note"><Tag size={18} /><p>A data do orçamento será preenchida automaticamente; revisões recebem nova data de cadastro e validade. A validade padrão é de 30 dias e o desconto é aplicado ao total líquido.</p></div>
-      <div className="modal-actions"><button type="button" className="secondary-button" onClick={() => setModal(false)}>Cancelar</button><button className="primary-button"><FileText size={16} /> {revisionQuote ? 'Criar nova versão' : 'Salvar orçamento'}</button></div>
+      <div className="cost-note"><Tag size={18} /><p>A data do orçamento será preenchida automaticamente; revisões recebem nova data de cadastro e validade. Pix é à vista; Cartão e Boleto permitem até 12 parcelas. O desconto é aplicado aos produtos; deslocamento e instalação são somados sem desconto.</p></div>
+      <div className="modal-actions"><button type="button" className="secondary-button" onClick={() => setModal(false)} disabled={quoteImporting}>Cancelar</button><button className="primary-button" disabled={quoteImporting}><FileText size={16} /> {revisionQuote ? 'Criar nova versão' : 'Salvar orçamento'}</button></div>
     </form></Modal>}
   </>;
 }
@@ -2494,8 +3211,8 @@ function SalesPage({ sales, quotes = [], profiles = [], onRun, user, profile }) 
   const [periodStart, periodEnd] = periodRange;
   const isCancelledSale = (sale) => isSaleInvoiceCancelled(sale)
     || Boolean(sale.quoteOutOfTermCancelled || sale.quoteExceptionallyCancelled
-      || (quotes || []).some((quote) => quote.saleId === sale.id && (quote.outOfTermCancelled || quote.exceptionalCancelled))
-      || (quotes || []).some((quote) => quote.id === sale.quoteId && (quote.outOfTermCancelled || quote.exceptionalCancelled)));
+      || (quotes || []).some((quote) => quote.saleId === sale.id && (quote.outOfTermCancelled || quote.exceptionalCancelled || quote.status === 'exceptionally_cancelled'))
+      || (quotes || []).some((quote) => quote.id === sale.quoteId && (quote.outOfTermCancelled || quote.exceptionalCancelled || quote.status === 'exceptionally_cancelled')));
 
   const filteredSales = sales.filter((sale) => {
     const saleDate = dateFilterValue(sale.createdAt || sale.soldAt);
@@ -2778,7 +3495,7 @@ function BillingPage({ sales, quotes, profiles, onRun, user, profile }) {
   );
   const exceptionallyCancelledQuoteMap = new Map(
     (quotes || [])
-      .filter((quote) => quote.exceptionalCancelled)
+      .filter((quote) => quote.exceptionalCancelled || quote.status === 'exceptionally_cancelled')
       .map((quote) => [quote.id, quote]),
   );
   const invoiceRows = sales.map((sale) => {
@@ -2789,7 +3506,7 @@ function BillingPage({ sales, quotes, profiles, onRun, user, profile }) {
       || (quotes || []).some((quote) => quote.outOfTermCancelled && quote.saleId === sale.id);
     const linkedExceptionalCancellation = sale.quoteExceptionallyCancelled
       || exceptionallyCancelledQuoteMap.has(sale.quoteId)
-      || (quotes || []).some((quote) => quote.exceptionalCancelled && quote.saleId === sale.id);
+      || (quotes || []).some((quote) => (quote.exceptionalCancelled || quote.status === 'exceptionally_cancelled') && quote.saleId === sale.id);
     const mustCancelEmittedInvoice = (linkedCancelledQuote || linkedExceptionalCancellation) && validated && !cancelled;
     const blockEmissionDueToQuoteCancel = (linkedCancelledQuote || linkedExceptionalCancellation) && !validated && !cancelled;
     const status = cancelled ? 'cancelled'
@@ -2946,6 +3663,9 @@ function BillingPage({ sales, quotes, profiles, onRun, user, profile }) {
           const approvedQuote = (quotes || []).find((quote) => quote.id === sale.quoteId || quote.saleId === sale.id);
           const hasApprovedQuote = approvedQuote
             && (approvedQuote.approvedAt || ['approved', 'effective'].includes(approvedQuote.status));
+          const canAccessQuoteDocument = hasApprovedQuote
+            && !approvedQuote.exceptionalCancelled
+            && approvedQuote.status !== 'exceptionally_cancelled';
           const statusLabel = cancelled ? 'NF cancelada'
             : mustCancelEmittedInvoice ? 'Pendente de cancelamento'
               : blockEmissionDueToQuoteCancel ? 'Orçamento cancelado — validação de NF bloqueada'
@@ -2979,8 +3699,8 @@ function BillingPage({ sales, quotes, profiles, onRun, user, profile }) {
             <footer className="invoice-card-footer">
               <div className="invoice-card-actions invoice-card-actions-secondary" aria-label="Consulta e documentos">
                 <button type="button" className="secondary-button" onClick={() => openInvoice(sale, validated ? 'consult' : 'validate')}><ShieldCheck size={15} /> Consultar SEF/SC</button>
-                {hasApprovedQuote && <button type="button" className="secondary-button invoice-preview-button" title="Visualizar em tela" aria-label="Visualizar orçamento em tela" onClick={() => setPreviewQuote(approvedQuote)}><Monitor size={15} /></button>}
-                {hasApprovedQuote && <button type="button" className="secondary-button" onClick={() => exportQuotePdf(approvedQuote, profiles, onRun, 'faturamento')}><Download size={14} /> Exportar PDF</button>}
+                {canAccessQuoteDocument && <button type="button" className="secondary-button invoice-preview-button" title="Visualizar em tela" aria-label="Visualizar orçamento em tela" onClick={() => setPreviewQuote(approvedQuote)}><Monitor size={15} /></button>}
+                {canAccessQuoteDocument && <button type="button" className="secondary-button" onClick={() => exportQuotePdf(approvedQuote, onRun, 'faturamento')}><Download size={14} /> Exportar PDF</button>}
               </div>
               <div className="invoice-card-actions invoice-card-actions-primary" aria-label="Ações de faturamento">
                 <button type="button" className="primary-button invoice-validate-button" onClick={() => openInvoice(sale)} disabled={validated || cancelled || blockEmissionDueToQuoteCancel}><FileText size={15} /> Validar NF</button>

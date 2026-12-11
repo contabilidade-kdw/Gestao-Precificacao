@@ -7,7 +7,8 @@ const storageKey = 'prisma-demo-data-v1';
 const demoAdmin = { uid: 'demo-admin', email: 'admin@prisma.local' };
 const demoColleague = { uid: 'demo-colleague', email: 'colega@prisma.local' };
 const demoAnalyst = { uid: 'demo-darlan', email: 'darlan@prisma.local' };
-const demoScreenPermissions = ['painel', 'produtos', 'estoque', 'orcamentos', 'vendas', 'faturamento', 'despesas', 'historico', 'chat', 'perfis'];
+const firstQuoteNumber = 2717;
+const demoScreenPermissions = ['painel', 'produtos', 'estoque', 'clientes', 'orcamentos', 'vendas', 'faturamento', 'despesas', 'historico', 'chat', 'perfis'];
 const timestamp = () => new Date().toISOString();
 const makeId = () => Math.random().toString(36).slice(2, 10);
 const localDateValue = (date = new Date()) => {
@@ -32,6 +33,7 @@ const makeSeedData = () => {
       { id: 'orcamento-pendente', customer: 'Mariana Costa', productId: 'produto-cafe', productName: 'Café especial 250g', quantity: 3, unitCost: 22.76, unitPrice: 30.72, margin: 35, total: 92.16, status: 'pending', createdBy: demoAdmin.uid, createdByName: 'Administrador demonstração', createdAt: now },
       { id: 'orcamento-efetivado', customer: 'Empório Central', productId: 'produto-caneca', productName: 'Caneca artesanal', quantity: 2, unitCost: 33.1, unitPrice: 48, margin: 45, total: 96, status: 'effective', createdBy: demoAdmin.uid, createdByName: 'Administrador demonstração', approvedBy: demoAdmin.uid, approvedByName: 'Administrador demonstração', approvedAt: now, saleId: 'venda-demo', soldAt: now, createdAt: now },
     ],
+    clientes: [],
     sales: [
       { id: 'venda-demo', quoteId: 'orcamento-efetivado', customer: 'Empório Central', productId: 'produto-caneca', productName: 'Caneca artesanal', quantity: 2, unitCost: 33.1, unitPrice: 48, total: 96, justification: '', createdBy: demoAdmin.uid, createdAt: now },
       { id: 'venda-abaixo-custo', customer: 'Loja do Bairro', productId: 'produto-cafe', productName: 'Café especial 250g', quantity: 2, unitCost: 22.76, unitPrice: 18, total: 36, justification: 'Desconto de lançamento aprovado pela gestão.', createdBy: demoAdmin.uid, createdAt: now },
@@ -73,6 +75,7 @@ function readData() {
     if (!Array.isArray(data.auditLogs)) data.auditLogs = [];
     if (!Array.isArray(data.chatConversations)) data.chatConversations = [];
     if (!Array.isArray(data.chatMessages)) data.chatMessages = [];
+    if (!Array.isArray(data.clientes)) data.clientes = [];
     if (!Array.isArray(data.stockReportProducts)) data.stockReportProducts = [];
     if (!Array.isArray(data.stockReportMovements)) data.stockReportMovements = [];
     if (!Array.isArray(data.materials)) data.materials = [];
@@ -117,6 +120,30 @@ function writeData(mutator) {
   mutator(data);
   localStorage.setItem(storageKey, JSON.stringify(data));
   notifyLocalSubscribers();
+}
+
+function reserveLocalQuoteNumber(data) {
+  const highestAssignedNumber = (data.quotes || []).reduce(
+    (highest, quote) => Math.max(highest, Number(quote.quoteNumber) || 0),
+    0,
+  );
+  const nextNumber = Math.max(
+    firstQuoteNumber,
+    Number(data.quoteNumberSequence) || firstQuoteNumber,
+    highestAssignedNumber + 1,
+  );
+  data.quoteNumberSequence = nextNumber + 1;
+  return nextNumber;
+}
+
+function throwMissingQuoteNumberFunction(error, functionName) {
+  const message = String(error?.message || '');
+  if (error?.code === 'PGRST202' && message.includes(`public.${functionName}`)) {
+    throw new Error(
+      'A numeração sequencial ainda não está disponível no Supabase. Aplique as migrations pendentes e recarregue o schema da API.',
+    );
+  }
+  throw error;
 }
 
 function snapshotDocument(item) {
@@ -173,6 +200,49 @@ export async function getDoc(reference) {
     .select('id, data').eq('collection_name', name).eq('id', id).maybeSingle();
   if (error) throw error;
   return data ? snapshotDocument({ id: data.id, ...data.data }) : { id, exists: () => false, data: () => undefined };
+}
+
+export async function nextQuoteNumber() {
+  if (demoMode) {
+    let quoteNumber;
+    writeData((data) => {
+      quoteNumber = reserveLocalQuoteNumber(data);
+    });
+    return quoteNumber;
+  }
+  const { data, error } = await supabase.rpc('next_quote_number');
+  if (error) throwMissingQuoteNumberFunction(error, 'next_quote_number');
+  const quoteNumber = Number(data);
+  if (!Number.isSafeInteger(quoteNumber) || quoteNumber < firstQuoteNumber) {
+    throw new Error('O sistema retornou um número de orçamento inválido.');
+  }
+  return quoteNumber;
+}
+
+export async function assignQuoteNumber(quoteId) {
+  if (!quoteId) throw new Error('Não foi possível identificar o orçamento para numeração.');
+  if (demoMode) {
+    let quoteNumber;
+    writeData((data) => {
+      const quote = (data.quotes || []).find((item) => item.id === quoteId);
+      if (!quote) throw new Error('Orçamento não encontrado para numeração.');
+      const existingNumber = Number(quote.quoteNumber);
+      if (Number.isSafeInteger(existingNumber) && existingNumber >= firstQuoteNumber) {
+        quoteNumber = existingNumber;
+        return;
+      }
+      quoteNumber = reserveLocalQuoteNumber(data);
+      quote.quoteNumber = quoteNumber;
+    });
+    return quoteNumber;
+  }
+  const { data, error } = await supabase.rpc('assign_quote_number', { p_quote_id: quoteId });
+  if (error) throwMissingQuoteNumberFunction(error, 'assign_quote_number');
+  const quoteNumber = Number(data);
+  if (!Number.isSafeInteger(quoteNumber) || quoteNumber < firstQuoteNumber) {
+    throw new Error('O sistema retornou um número de orçamento inválido.');
+  }
+  return quoteNumber;
 }
 
 export async function addDoc(reference, value) {
@@ -502,6 +572,91 @@ export async function listProfiles() {
   return (data || []).map(profileFromRow);
 }
 
+const clientColumns = [
+  'cnpj', 'razao_social', 'nome_fantasia', 'logradouro', 'numero', 'complemento',
+  'bairro', 'municipio', 'uf', 'cep', 'email', 'telefone', 'particularidades',
+];
+
+export async function listClients(userId) {
+  if (!userId) throw new Error('Não foi possível identificar o usuário autenticado para carregar clientes.');
+  if (demoMode) {
+    return readData().clientes
+      .filter((client) => client.user_id === userId)
+      .sort((left, right) => left.razao_social.localeCompare(right.razao_social, 'pt-BR'));
+  }
+  const { data, error } = await supabase.from('clientes')
+    .select('*')
+    .eq('user_id', userId)
+    .order('razao_social', { ascending: true });
+  if (error) throw error;
+  return data || [];
+}
+
+export async function saveClient(client, userId, clientId = '') {
+  if (!userId) throw new Error('Não foi possível identificar o usuário autenticado para salvar o cliente.');
+  const values = Object.fromEntries(clientColumns.map((column) => [
+    column,
+    column === 'particularidades'
+      ? String(client[column] || '').trim() || null
+      : String(client[column] || '').trim(),
+  ]));
+  if (!values.cnpj || !values.razao_social) {
+    throw new Error('Informe o CNPJ e a razão social do cliente.');
+  }
+  if (values.uf) values.uf = values.uf.toUpperCase();
+
+  if (demoMode) {
+    let savedClient;
+    writeData((data) => {
+      if (clientId) {
+        const index = data.clientes.findIndex((item) => item.id === clientId && item.user_id === userId);
+        if (index < 0) throw new Error('Cliente não encontrado ou não pertence ao usuário atual.');
+        savedClient = { ...data.clientes[index], ...values };
+        data.clientes[index] = savedClient;
+      } else {
+        savedClient = {
+          id: makeId(),
+          user_id: userId,
+          ...values,
+          created_at: timestamp(),
+        };
+        data.clientes.push(savedClient);
+      }
+    });
+    return savedClient;
+  }
+
+  const request = clientId
+    ? supabase.from('clientes').update(values).eq('id', clientId).eq('user_id', userId).select().maybeSingle()
+    : supabase.from('clientes').insert({ ...values, user_id: userId }).select().single();
+  const { data, error } = await request;
+  if (error) throw error;
+  if (!data) throw new Error('Cliente não encontrado ou não pertence ao usuário atual.');
+  return data;
+}
+
+export async function deleteClient(clientId, userId) {
+  if (!clientId || !userId) throw new Error('Não foi possível identificar o cliente e o usuário para excluir.');
+  if (demoMode) {
+    let deleted = false;
+    writeData((data) => {
+      const currentLength = data.clientes.length;
+      data.clientes = data.clientes.filter((client) => client.id !== clientId || client.user_id !== userId);
+      deleted = data.clientes.length !== currentLength;
+    });
+    if (!deleted) throw new Error('Cliente não encontrado ou não pertence ao usuário atual.');
+    return;
+  }
+  const { data, error } = await supabase.from('clientes')
+    .delete()
+    .eq('id', clientId)
+    .eq('user_id', userId)
+    .select('id')
+    .maybeSingle();
+  if (error) throw error;
+  if (!data) throw new Error('Cliente não encontrado ou não pertence ao usuário atual.');
+}
+
 export async function ensureFirebaseProfile(user, { name, whatsappPhone, whatsappOptIn } = {}) {
   if (!user?.uid) throw new Error('Não foi possível identificar o usuário autenticado.');
   const { error } = await supabase.rpc('ensure_profile', {
@@ -761,46 +916,134 @@ export async function finalizeQuoteSale(quote, justification, userId, actorName)
     return runTransaction(db, async (transaction) => {
       const quoteRef = doc(db, 'quotes', quote.id);
       const quoteSnapshot = await transaction.get(quoteRef);
-      if (!quoteSnapshot.exists() || quoteSnapshot.data().status !== 'approved') {
+      if (!quoteSnapshot.exists()) {
+        throw new Error('Orçamento não encontrado.');
+      }
+      const currentQuote = quoteSnapshot.data();
+      if (currentQuote.status === 'effective') {
+        return { quote: currentQuote, alreadyFinalized: true };
+      }
+      if (currentQuote.status !== 'approved') {
         throw new Error('Aprove o orçamento antes de registrar a venda.');
       }
-      if (isQuoteExpired(quoteSnapshot.data())) {
+      if (isQuoteExpired(currentQuote)) {
         throw new Error('O orçamento venceu e não pode ser registrado como venda.');
       }
-      const productRef = doc(db, 'products', quote.productId);
-      const productSnapshot = await transaction.get(productRef);
-      if (!productSnapshot.exists() || Number(productSnapshot.data().stock) < Number(quote.quantity)) {
-        throw new Error('Estoque insuficiente para concluir este orçamento.');
+      const items = Array.isArray(currentQuote.items) && currentQuote.items.length
+        ? currentQuote.items
+        : [currentQuote];
+      const quantities = new Map();
+      for (const item of items) {
+        const quantity = Number(item.quantity);
+        const unitPrice = Number(item.unitPrice);
+        const unitCost = Number(item.unitCost);
+        if (!item.productId || !Number.isInteger(quantity) || quantity <= 0
+          || !Number.isFinite(unitPrice) || unitPrice < 0
+          || !Number.isFinite(unitCost) || unitCost < 0) {
+          throw new Error('Os valores de um ou mais itens do orçamento são inválidos.');
+        }
+        if (unitPrice < unitCost && String(justification || '').trim().length < 10) {
+          throw new Error('Justificativa obrigatória: informe pelo menos 10 caracteres para liberar esta venda.');
+        }
+        quantities.set(item.productId, (quantities.get(item.productId) || 0) + quantity);
       }
-      const saleRef = doc(collection(db, 'sales'));
-      const movementRef = doc(collection(db, 'stockMovements'));
+
+      const productSnapshots = new Map();
+      await Promise.all(Array.from(quantities.keys()).map(async (productId) => {
+        const snapshot = await transaction.get(doc(db, 'products', productId));
+        const stock = Number(snapshot.data()?.stock);
+        if (!snapshot.exists() || !Number.isFinite(stock) || stock < quantities.get(productId)) {
+          throw new Error('Estoque insuficiente para concluir este orçamento.');
+        }
+        productSnapshots.set(productId, snapshot);
+      }));
+
       const createdAt = serverTimestamp();
-      transaction.update(productRef, { stock: Number(productSnapshot.data().stock) - Number(quote.quantity) });
-      transaction.set(saleRef, {
-        quoteId: quote.id, customer: quote.customer, productId: quote.productId,
-        productName: quote.productName, quantity: Number(quote.quantity),
-        unitCost: Number(quote.unitCost), unitPrice: Number(quote.unitPrice),
-        total: Number(quote.total), discountPercent: Number(quote.discountPercent) || 0,
-        discountAmount: Number(quote.discountAmount) || 0,
-        paymentMethod: quote.paymentMethod || '',
-        paymentTerms: quote.paymentTerms || '',
-        justification: justification?.trim() || '',
-        createdBy: userId, createdByName: actorName,
-        createdAt,
+      for (const [productId, quantity] of quantities) {
+        const productRef = doc(db, 'products', productId);
+        const productSnapshot = productSnapshots.get(productId);
+        transaction.update(productRef, { stock: Number(productSnapshot.data().stock) - quantity });
+      }
+
+      const saleIds = [];
+      items.forEach((item, index) => {
+        const saleRef = doc(collection(db, 'sales'));
+        const movementRef = doc(collection(db, 'stockMovements'));
+        const quantity = Number(item.quantity);
+        const saleTotal = Number(item.total ?? (quantity * Number(item.unitPrice)));
+        saleIds.push(saleRef.id);
+        transaction.set(saleRef, {
+          quoteId: quote.id,
+          quoteItemIndex: index,
+          customer: currentQuote.customer,
+          productId: item.productId,
+          productName: item.productName || '',
+          description: item.description || '',
+          quantity,
+          unitCost: Number(item.unitCost),
+          unitPrice: Number(item.unitPrice),
+          total: saleTotal,
+          discountPercent: Number(item.discountPercent ?? currentQuote.discountPercent) || 0,
+          discountAmount: Number(item.discountAmount) || 0,
+          paymentMethod: currentQuote.paymentMethod || '',
+          paymentTerms: currentQuote.paymentTerms || '',
+          justification: justification?.trim() || '',
+          createdBy: userId,
+          createdByName: actorName,
+          createdAt,
+        });
+        transaction.set(movementRef, {
+          productId: item.productId,
+          productName: item.productName || '',
+          type: 'sale',
+          quantity,
+          reason: 'Venda realizada',
+          createdAt,
+          createdBy: userId,
+          createdByName: actorName,
+        });
       });
-      transaction.set(movementRef, {
-        productId: quote.productId, productName: quote.productName, type: 'sale',
-        quantity: Number(quote.quantity), reason: 'Venda realizada', createdAt,
-        createdBy: userId, createdByName: actorName,
-      });
-      transaction.update(quoteRef, { status: 'effective', soldAt: createdAt, saleId: saleRef.id });
+      const finalizedQuote = {
+        ...currentQuote,
+        status: 'effective',
+        soldAt: createdAt,
+        saleId: saleIds[0],
+        saleIds,
+      };
+      transaction.update(quoteRef, finalizedQuote);
+      return { quote: finalizedQuote, alreadyFinalized: false };
     });
+  }
+  const current = await getDoc(doc(db, 'quotes', quote.id));
+  if (!current.exists()) throw new Error('Orçamento não encontrado.');
+  if (current.data().status === 'effective') {
+    return { quote: current.data(), alreadyFinalized: true };
+  }
+  if (current.data().status !== 'approved') {
+    throw new Error('Aprove o orçamento antes de registrar a venda.');
   }
   const { error } = await supabase.rpc('finalize_quote', {
     quote_id: quote.id,
     below_cost_justification: justification?.trim() || '',
   });
+  if (error?.code === 'P0002') {
+    const latest = await getDoc(doc(db, 'quotes', quote.id));
+    if (latest.exists()) {
+      const latestQuote = latest.data();
+      if (latestQuote.status === 'effective') {
+        return { quote: latestQuote, alreadyFinalized: true };
+      }
+      if (latestQuote.status === 'approved') {
+        throw new Error('O orçamento está aprovado no banco, mas a função de registro não reconheceu esse status. Confirme se a migration de correção foi aplicada ao mesmo projeto Supabase usado pelo app.');
+      }
+    }
+  }
   if (error) throw error;
+  const finalized = await getDoc(doc(db, 'quotes', quote.id));
+  if (!finalized.exists() || finalized.data().status !== 'effective') {
+    throw new Error('A venda foi processada, mas o orçamento não foi atualizado. Verifique o status antes de tentar novamente.');
+  }
+  return { quote: finalized.data(), alreadyFinalized: false };
 }
 
 export async function registerSaleInvoice(saleId, accessKey, invoiceNumber, userId, actorName) {
@@ -875,16 +1118,34 @@ export async function approveQuote(quote, userId, actorName) {
   if (demoMode) {
     if (quote.status !== 'pending') throw new Error('Somente orçamentos pendentes podem ser aprovados.');
     if (isQuoteExpired(quote)) throw new Error('O orçamento venceu e não pode ser aprovado.');
+    const approvedAt = serverTimestamp();
     await updateDoc(doc(db, 'quotes', quote.id), {
       status: 'approved',
-      approvedAt: serverTimestamp(),
+      approvedAt,
       approvedBy: userId,
       approvedByName: actorName,
     });
-    return;
+    return {
+      quote: { ...quote, status: 'approved', approvedAt, approvedBy: userId, approvedByName: actorName },
+      alreadyApproved: false,
+    };
   }
   const { error } = await supabase.rpc('approve_quote', { p_quote_id: quote.id });
+  if (error?.code === 'P0002') {
+    const current = await getDoc(doc(db, 'quotes', quote.id));
+    if (current.exists() && current.data().status === 'approved') {
+      return { quote: current.data(), alreadyApproved: true };
+    }
+  }
   if (error) throw error;
+  const approved = await getDoc(doc(db, 'quotes', quote.id));
+  if (!approved.exists() || approved.data().status !== 'approved') {
+    throw new Error('A aprovação não foi confirmada no orçamento. Atualize a tela antes de tentar novamente.');
+  }
+  return {
+    quote: approved.data(),
+    alreadyApproved: false,
+  };
 }
 
 export async function rejectQuote(quote, userId, actorName) {
@@ -946,17 +1207,16 @@ export async function cancelQuoteOutOfTerm(quote, justification, userId, actorNa
         outOfTermCancelledByName: actorName,
       };
 
-      const linkedSaleIndex = (data.sales || []).findIndex(
-        (sale) => sale.id === currentQuote.saleId || sale.quoteId === currentQuote.id,
-      );
-      if (linkedSaleIndex >= 0) {
-        data.sales[linkedSaleIndex] = {
-          ...data.sales[linkedSaleIndex],
-          quoteOutOfTermCancelled: true,
-          quoteOutOfTermCancelReason: cleanReason,
-          quoteOutOfTermCancelledAt: cancelledAt,
-        };
-      }
+      (data.sales || []).forEach((sale, index) => {
+        if (sale.id === currentQuote.saleId || sale.quoteId === currentQuote.id) {
+          data.sales[index] = {
+            ...sale,
+            quoteOutOfTermCancelled: true,
+            quoteOutOfTermCancelReason: cleanReason,
+            quoteOutOfTermCancelledAt: cancelledAt,
+          };
+        }
+      });
     });
     return;
   }
@@ -974,26 +1234,37 @@ export async function cancelQuoteExceptionally(quote, justification, userId, act
   if (cleanReason.length < 10) {
     throw new Error('Informe uma justificativa com pelo menos 10 caracteres para o cancelamento excepcional.');
   }
+  if (quote.exceptionalCancelled || quote.status === 'exceptionally_cancelled') {
+    return { quote: { ...quote, exceptionalCancelled: true }, alreadyCancelled: true };
+  }
+  if (quote.outOfTermCancelled) {
+    throw new Error('Este orçamento já foi cancelado fora do prazo.');
+  }
   if (!['approved', 'effective'].includes(quote.status)) {
     throw new Error('Somente orçamentos aprovados ou com venda registrada podem ser cancelados excepcionalmente.');
-  }
-  if (quote.exceptionalCancelled || quote.outOfTermCancelled) {
-    throw new Error('Este orçamento já foi cancelado.');
   }
 
   if (demoMode) {
     const cancelledAt = serverTimestamp();
+    let cancellation;
     writeData((data) => {
       const quoteIndex = (data.quotes || []).findIndex((item) => item.id === quote.id);
       if (quoteIndex < 0) throw new Error('Orçamento não encontrado na demonstração.');
       const currentQuote = data.quotes[quoteIndex];
+      if (currentQuote.exceptionalCancelled || currentQuote.status === 'exceptionally_cancelled') {
+        cancellation = {
+          quote: { ...currentQuote, exceptionalCancelled: true },
+          alreadyCancelled: true,
+        };
+        return;
+      }
+      if (currentQuote.outOfTermCancelled) {
+        throw new Error('Este orçamento já foi cancelado fora do prazo.');
+      }
       if (!['approved', 'effective'].includes(currentQuote.status)) {
         throw new Error('Somente orçamentos aprovados ou com venda registrada podem ser cancelados excepcionalmente.');
       }
-      if (currentQuote.exceptionalCancelled || currentQuote.outOfTermCancelled) {
-        throw new Error('Este orçamento já foi cancelado.');
-      }
-      data.quotes[quoteIndex] = {
+      const cancelledQuote = {
         ...currentQuote,
         status: 'exceptionally_cancelled',
         exceptionalCancelled: true,
@@ -1002,27 +1273,41 @@ export async function cancelQuoteExceptionally(quote, justification, userId, act
         exceptionalCancelledBy: userId,
         exceptionalCancelledByName: actorName,
       };
+      data.quotes[quoteIndex] = cancelledQuote;
+      cancellation = { quote: cancelledQuote, alreadyCancelled: false };
 
-      const linkedSaleIndex = (data.sales || []).findIndex(
-        (sale) => sale.id === currentQuote.saleId || sale.quoteId === currentQuote.id,
-      );
-      if (linkedSaleIndex >= 0) {
-        data.sales[linkedSaleIndex] = {
-          ...data.sales[linkedSaleIndex],
-          quoteExceptionallyCancelled: true,
-          quoteExceptionalCancelReason: cleanReason,
-          quoteExceptionallyCancelledAt: cancelledAt,
-        };
-      }
+      (data.sales || []).forEach((sale, index) => {
+        if (sale.id === currentQuote.saleId || sale.quoteId === currentQuote.id) {
+          data.sales[index] = {
+            ...sale,
+            quoteExceptionallyCancelled: true,
+            quoteExceptionalCancelReason: cleanReason,
+            quoteExceptionallyCancelledAt: cancelledAt,
+          };
+        }
+      });
     });
-    return;
+    return cancellation;
   }
 
   const { error } = await supabase.rpc('cancel_quote_exceptionally', {
     p_quote_id: quote.id,
     p_justification: cleanReason,
   });
+  if (error?.code === '22023') {
+    const current = await getDoc(doc(db, 'quotes', quote.id));
+    if (current.exists()
+      && (current.data().exceptionalCancelled || current.data().status === 'exceptionally_cancelled')) {
+      return { quote: current.data(), alreadyCancelled: true };
+    }
+  }
   if (error) throw error;
+  const cancelled = await getDoc(doc(db, 'quotes', quote.id));
+  if (!cancelled.exists()
+    || (!cancelled.data().exceptionalCancelled && cancelled.data().status !== 'exceptionally_cancelled')) {
+    throw new Error('O cancelamento excepcional não foi confirmado no orçamento. Atualize a tela antes de tentar novamente.');
+  }
+  return { quote: cancelled.data(), alreadyCancelled: false };
 }
 
 export async function sendChatMessage({ recipientId, text, messageId, senderId, senderName }) {

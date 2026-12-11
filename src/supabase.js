@@ -19,12 +19,13 @@ const configured = validSupabaseUrl
 export const supabaseConfigured = configured;
 export const demoMode = import.meta.env.MODE === 'demo'
   || import.meta.env.VITE_DEMO_MODE === 'true';
+const firebaseAccessToken = async () => {
+  const user = firebaseAuth?.currentUser;
+  return user ? user.getIdToken() : null;
+};
 export const supabase = configured && !demoMode
   ? createClient(supabaseUrl, supabaseAnonKey, {
-    accessToken: async () => {
-      const user = firebaseAuth?.currentUser;
-      return user ? user.getIdToken() : null;
-    },
+    accessToken: firebaseAccessToken,
     auth: {
       autoRefreshToken: false,
       detectSessionInUrl: false,
@@ -36,6 +37,7 @@ export const supabase = configured && !demoMode
 
 export const realtimeSupabase = configured && !demoMode
   ? createClient(supabaseUrl, supabaseAnonKey, {
+    accessToken: firebaseAccessToken,
     auth: {
       autoRefreshToken: false,
       detectSessionInUrl: false,
