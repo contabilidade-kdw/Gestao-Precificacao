@@ -12,7 +12,7 @@ import {
   Activity, ArrowDownToLine, ArrowUpFromLine, BadgeDollarSign, Boxes, Building2,
   Ban, Check, CheckCheck, ChevronDown, CircleDollarSign, ClipboardList, Download, FileText,
   History, LayoutDashboard, LogOut, MessageCircle, Package, Pencil, Plus, Search, Send, ShieldCheck,
-  RotateCcw, ShoppingCart, Tag, Trash2, Upload, Users, X, Monitor,
+  RotateCcw, ShoppingCart, Tag, Trash2, Upload, Users, X, Monitor, TrendingDown, TrendingUp, Target,
 } from 'lucide-react';
 import { db, demoMode, realtimeSupabase, supabase, supabaseConfigured } from './supabase.js';
 import { firebaseAuth, firebaseConfigured } from './firebase.js';
@@ -34,6 +34,7 @@ import {
   calculateProductUnitCost, DEFAULT_RATEIO_PARAMETERS, removeIndirectExpenseFromList,
   suggestedSellingPrice, upsertIndirectExpense, useRateioIndireto,
 } from './rateioIndireto.js';
+import { buildDashboardAnalytics, dashboardPeriodOptions } from './dashboardMetrics.js';
 
 const screens = [
   { id: 'painel', label: 'Painel de gestão', icon: LayoutDashboard },
@@ -50,6 +51,7 @@ const screens = [
   { id: 'perfis', label: 'Perfis e acessos', icon: Users },
 ];
 const permissionScreens = screens;
+const DashboardCharts = React.lazy(() => import('./DashboardCharts.jsx'));
 const money = (value) => new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(Number(value) || 0);
 const suggestedPriceLabel = (value) => value == null ? 'Indisponível' : money(value);
 const stockQuantityFormatter = new Intl.NumberFormat('pt-BR', { maximumFractionDigits: 4 });
@@ -924,27 +926,123 @@ function App() {
   </div></ProtectedModuleRoute>;
 }
 
-function Dashboard({ products, materials = [], expenses, quotes, sales, activeDreReport, rateio }) {
-  const [belowCostOnly, setBelowCostOnly] = useState(false);
-  const belowCostSales = sales.filter((sale) => Number(sale.unitPrice) < Number(sale.unitCost));
-  const filteredSales = (belowCostOnly ? belowCostSales : sales)
-    .slice().sort((a, b) => timeValue(b.createdAt) - timeValue(a.createdAt));
-  const stockValue = products.reduce((sum, product) => sum + (Number(product.stock) || 0) * productCost(product, products, expenses, activeDreReport, materials, rateio), 0);
-  const totalSold = sales.reduce((sum, sale) => sum + (Number(sale.total) || 0), 0);
-  const effective = quotes.filter((quote) => quote.status === 'effective').length;
-  const pending = quotes.filter((quote) => ['pending', 'approved'].includes(quote.status)).length;
-  const metrics = [
-    { title: 'Valor em estoque', value: money(stockValue), hint: `${products.reduce((sum, item) => sum + (Number(item.stock) || 0), 0)} unidades disponíveis`, icon: Boxes, tone: 'blue' },
-    { title: 'Vendas realizadas', value: money(totalSold), hint: `${sales.length} itens vendidos`, icon: CircleDollarSign, tone: 'green' },
-    { title: 'Orçamentos efetivados', value: effective, hint: 'convertidos em venda', icon: Check, tone: 'violet' },
-    { title: 'Orçamentos em aberto', value: pending, hint: 'aguardando conclusão', icon: ClipboardList, tone: 'amber' },
-  ];
-  return <><div className="welcome-row"><div><h2>Visão geral</h2><p className="muted">Acompanhe os principais indicadores da sua operação.</p></div><span className="date-pill">{new Date().toLocaleDateString('pt-BR', { dateStyle: 'long' })}</span></div>
-    <div className="metric-grid">{metrics.map(({ title, value, hint, icon: Icon, tone }) => <article className="metric-card" key={title}><div className={`metric-icon ${tone}`}><Icon size={19} /></div><p>{title}</p><strong>{value}</strong><small>{hint}</small></article>)}</div>
-    <section className="panel table-panel"><div className="panel-heading"><div><h2>{belowCostOnly ? 'Vendas abaixo do custo' : 'Vendas recentes'}</h2><p className="muted">{belowCostOnly ? 'Cada venda exibe a justificativa registrada.' : 'Itens efetivamente vendidos, não apenas orçados.'}</p></div><button className={`secondary-button ${belowCostOnly ? 'filter-active' : ''}`} onClick={() => setBelowCostOnly(!belowCostOnly)}><Search size={16} />{belowCostOnly ? 'Mostrar todas' : `Abaixo do custo (${belowCostSales.length})`}</button></div>
-      <SalesTable sales={belowCostOnly ? filteredSales : filteredSales.slice(0, 8)} empty="Nenhuma venda registrada." />
-    </section>
-  </>;
+function Dashboard({ products, materials = [], quotes, sales, rateio }) {
+  const [period, setPeriod] = useState('month');
+  const [salesFilter, setSalesFilter] = useState('all');
+  const productBaseCost = useCallback((product) => directCost(product, materials), [materials]);
+  const analytics = useMemo(() => buildDashboardAnalytics({
+    sales,
+    quotes,
+    products,
+    rateio,
+    period,
+    productBaseCost,
+  }), [sales, quotes, products, rateio, period, productBaseCost]);
+  const stockValue = products.reduce((sum, product) => sum
+    + (Number(product.stock) || 0) * productCost(product, products, [], null, materials, rateio), 0)
+    + materials.reduce((sum, material) => sum
+      + (Number(material.stock) || 0) * (Number(material.unitCost) || 0), 0);
+  const stockUnits = products.reduce((sum, product) => sum + (Number(product.stock) || 0), 0)
+    + materials.reduce((sum, material) => sum + (Number(material.stock) || 0), 0);
+  const filteredSales = analytics.periodSales
+    .slice()
+    .sort((left, right) => right.date - left.date);
+  const belowCostSales = filteredSales.filter((sale) => sale.contribution < 0);
+  const healthySales = filteredSales.filter((sale) => sale.healthy && sale.contribution >= 0);
+  const visibleSales = (salesFilter === 'below-cost'
+    ? belowCostSales
+    : salesFilter === 'healthy' ? healthySales : filteredSales).slice(0, 8);
+  const previousChange = analytics.revenueChangePercent;
+  const marginWithinGoal = analytics.averageMarginPercent >= analytics.targetMarginPercent;
+  const marginChangeLabel = previousChange == null
+    ? analytics.current.revenue > 0 ? 'Novo período' : 'Sem vendas anteriores'
+    : `${previousChange > 0 ? '+' : ''}${previousChange.toLocaleString('pt-BR', { maximumFractionDigits: 1 })}% vs. período anterior`;
+  const maxProductProfit = Math.max(0, ...analytics.topProducts.map((item) => item.profit));
+  const maxProductLoss = Math.max(0, ...analytics.topProducts.map((item) => Math.abs(Math.min(0, item.profit))));
+
+  return <section className="dashboard-page">
+    <div className="welcome-row dashboard-heading">
+      <div><h2>Visão geral</h2><p className="muted">Saúde financeira, margem e desempenho da operação.</p></div>
+      <label className="dashboard-period-select"><span>Período</span><select value={period} onChange={(event) => setPeriod(event.currentTarget.value)} aria-label="Filtrar indicadores por período">
+        {dashboardPeriodOptions.map((option) => <option value={option.value} key={option.value}>{option.label}</option>)}
+      </select></label>
+    </div>
+
+    <div className="dashboard-kpi-grid">
+      <article className="dashboard-kpi-card">
+        <div className="dashboard-kpi-heading"><span><span className="dashboard-kpi-icon blue"><CircleDollarSign size={19} /></span>Faturamento realizado</span>
+          <span className={`dashboard-comparison ${previousChange == null ? 'neutral' : previousChange >= 0 ? 'positive' : 'negative'}`}>{previousChange != null && (previousChange >= 0 ? <TrendingUp size={13} /> : <TrendingDown size={13} />)}{marginChangeLabel}</span>
+        </div>
+        <strong className="dashboard-kpi-value">{money(analytics.current.revenue)}</strong>
+        <div className="dashboard-kpi-foot"><span>Ticket médio</span><strong>{money(analytics.periodSales.length ? analytics.current.revenue / analytics.periodSales.length : 0)}</strong></div>
+      </article>
+
+      <article className="dashboard-kpi-card">
+        <div className="dashboard-kpi-heading"><span><span className="dashboard-kpi-icon green"><TrendingUp size={19} /></span>Margem de contribuição média</span>
+          <span className={`dashboard-goal-badge ${analytics.current.revenue ? marginWithinGoal ? 'healthy' : 'warning' : 'neutral'}`}>
+            {analytics.current.revenue ? marginWithinGoal ? 'Dentro da meta' : 'Abaixo da meta' : 'Sem vendas'}
+          </span>
+        </div>
+        <strong className="dashboard-kpi-value">{analytics.averageMarginPercent.toLocaleString('pt-BR', { minimumFractionDigits: 1, maximumFractionDigits: 1 })}%</strong>
+        <div className="dashboard-kpi-foot"><span>{analytics.hasMarginTarget ? `Meta média ${analytics.targetMarginPercent.toLocaleString('pt-BR', { maximumFractionDigits: 1 })}%` : 'Meta de equilíbrio 0%'}</span><strong>{money(analytics.current.contribution)}</strong></div>
+      </article>
+
+      <article className="dashboard-kpi-card">
+        <div className="dashboard-kpi-heading"><span><span className="dashboard-kpi-icon violet"><Target size={19} /></span>Conversão de orçamentos</span></div>
+        <strong className="dashboard-kpi-value">{analytics.conversionRate.toLocaleString('pt-BR', { minimumFractionDigits: 1, maximumFractionDigits: 1 })}%</strong>
+        <div className="dashboard-kpi-foot"><span>{analytics.conversion.effective} convertidos · {analytics.conversion.open} em aberto</span><strong>{analytics.conversion.total} no período</strong></div>
+      </article>
+
+      <article className="dashboard-kpi-card">
+        <div className="dashboard-kpi-heading"><span><span className="dashboard-kpi-icon amber"><Boxes size={19} /></span>Capital em estoque</span></div>
+        <strong className="dashboard-kpi-value">{money(stockValue)}</strong>
+        <div className="dashboard-kpi-foot"><span>Produtos e materiais</span><strong>{stockQuantityLabel(stockUnits)} un. disponíveis</strong></div>
+      </article>
+    </div>
+
+    <React.Suspense fallback={<div className="dashboard-chart-loading">Carregando gráficos…</div>}>
+      <DashboardCharts analytics={analytics} money={money} />
+    </React.Suspense>
+
+    <div className="dashboard-bottom-grid">
+      <section className="panel dashboard-panel dashboard-ranking-panel">
+        <header className="dashboard-panel-heading"><div><h3>Top 5 produtos por rentabilidade</h3><p className="muted">Ordenados pela contribuição financeira.</p></div></header>
+        {analytics.topProducts.length
+          ? <div className="dashboard-ranking-list">{analytics.topProducts.map((product) => {
+            const width = product.profit >= 0
+              ? maxProductProfit ? product.profit / maxProductProfit * 100 : 0
+              : maxProductLoss ? Math.abs(product.profit) / maxProductLoss * 100 : 0;
+            return <div className="dashboard-ranking-item" key={product.id}>
+              <div className="dashboard-ranking-title"><strong title={product.name}>{product.name}</strong><span className={product.profit < 0 ? 'negative' : ''}>{money(product.profit)}</span></div>
+              <div className="dashboard-progress-track"><span className={product.profit < 0 ? 'negative' : ''} style={{ width: `${width}%` }} /></div>
+              <small>{product.marginPercent.toLocaleString('pt-BR', { maximumFractionDigits: 1 })}% de margem</small>
+            </div>;
+          })}</div>
+          : <div className="dashboard-chart-empty">Sem vendas no período selecionado.</div>}
+      </section>
+
+      <section className="panel dashboard-panel dashboard-recent-sales">
+        <header className="dashboard-panel-heading dashboard-sales-heading"><div><h3>Vendas recentes & auditoria de margem</h3><p className="muted">Vendas efetivadas no período selecionado · até 8 registros.</p></div>
+          <div className="dashboard-sales-tabs" role="group" aria-label="Filtrar vendas por margem">
+            <button type="button" className={salesFilter === 'all' ? 'selected' : ''} onClick={() => setSalesFilter('all')}>Todas</button>
+            <button type="button" className={salesFilter === 'healthy' ? 'selected' : ''} onClick={() => setSalesFilter('healthy')}>Margem Saudável</button>
+            <button type="button" className={salesFilter === 'below-cost' ? 'selected below' : ''} onClick={() => setSalesFilter('below-cost')}>Abaixo do Custo <span>{belowCostSales.length}</span></button>
+          </div>
+        </header>
+        {visibleSales.length
+          ? <div className="table-wrap dashboard-sales-table"><table><thead><tr><th>Produto</th><th>Cliente</th><th>Data</th><th>Qtd.</th><th>Valor unitário</th><th>Total</th><th>Margem (%)</th><th>Auditoria</th></tr></thead><tbody>
+            {visibleSales.map((sale) => <tr key={sale.id}>
+              <td><strong>{sale.productName || '—'}</strong></td><td>{sale.customer || '—'}</td><td>{dateLabel(sale.date)}</td><td>{sale.quantity}</td><td>{money(sale.unitPrice)}</td><td><strong>{money(sale.revenue)}</strong></td>
+              <td><span className={`dashboard-margin-tag ${sale.contribution < 0 ? 'loss' : sale.healthy ? 'healthy' : 'warning'}`}>{sale.marginPercent.toLocaleString('pt-BR', { maximumFractionDigits: 1 })}%</span></td>
+              <td>{sale.contribution < 0
+                ? <span className="below-tag" title={sale.justification}>Abaixo do custo{sale.justification ? ` · ${sale.justification}` : ''}</span>
+                : sale.healthy ? <span className="regular-tag">Margem saudável</span> : <span className="dashboard-audit-warning">Abaixo da meta</span>}</td>
+            </tr>)}
+          </tbody></table></div>
+          : <div className="dashboard-chart-empty">{salesFilter === 'below-cost' ? 'Nenhuma venda abaixo do custo.' : salesFilter === 'healthy' ? 'Nenhuma venda com margem saudável.' : 'Nenhuma venda no período selecionado.'}</div>}
+      </section>
+    </div>
+  </section>;
 }
 
 function timeValue(value) { return value ? new Date(value).getTime() : 0; }
