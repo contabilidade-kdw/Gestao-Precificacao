@@ -68,11 +68,12 @@ supabase link --project-ref SEU_PROJECT_REF
 supabase db push
 ```
 
-`supabase db push` aplica as migrações pendentes em `supabase/migrations/`. A migração inicial cria:
+`supabase db push` aplica as migrações pendentes em `supabase/migrations/`. As migrações criam:
 
 - perfis de usuário com cadastro pendente por padrão; os IDs são Firebase UIDs em colunas `text`;
 - registros de produtos, despesas, orçamentos, vendas, estoque, DRE, auditoria e chat em Postgres;
 - políticas Row Level Security (RLS) baseadas nos perfis e telas autorizadas;
+- catálogo de módulos e solicitações de acesso em `usuario_modulos` e `solicitacoes_modulos`, com consulta do próprio usuário e escrita de permissões restrita a administradores;
 - RPCs transacionais para movimentação/importação de estoque e efetivação de orçamento;
 - bucket privado `dre-reports`, com políticas de acesso e limite de 10 MB;
 - publicação Realtime para os dados usados pela interface.
@@ -104,7 +105,11 @@ Use **Importar movimentação Êxitho (XLS)** para revisar e importar relatório
 
 Na tela **Despesas e DRE**, anexe relatórios `.csv` ou `.pdf` com até 10 MB. O CSV aceita UTF-8 ou Windows-1252; o PDF precisa ter texto selecionável. Os meses e contas detalhadas são lidos para revisão, com sugestões de classificação direta/indireta e seleção do rateio.
 
-As despesas indiretas selecionadas do DRE são rateadas junto das despesas manuais. As contas diretas ficam disponíveis para conferência e não são somadas automaticamente aos custos unitários. O arquivo original é guardado no bucket privado `dre-reports`.
+Cadastre despesas indiretas manualmente ou importe-as do DRE. Configure as horas produtivas mensais, o faturamento médio e o método padrão de rateio por hora ou por percentual sobre a venda; os indicadores são atualizados automaticamente. Apenas o DRE selecionado entra no rateio. As contas diretas ficam disponíveis para conferência e não são somadas automaticamente aos custos unitários. O arquivo original é guardado no bucket privado `dre-reports`.
+
+A migração `20261211120000_indirect_expense_allocation.sql` cria `despesas_indiretas` e `parametros_rateio`, protegidas por RLS e associadas ao UID do Firebase em `user_id`; aplique-a no Supabase antes de usar esses recursos em produção. Despesas legadas em `app_records` sem UID não são atribuídas nem copiadas automaticamente: recadastre-as na nova lista usando a conta correta.
+
+A migração `20261211145000_usuario_modulos.sql` cria as permissões e solicitações do hub KWD TECH. Ela concede inicialmente o módulo `precificacao` a perfis ativos existentes que já possuam permissões de tela ou papel de administrador. Novos módulos devem ser ativados em `usuario_modulos` por um administrador; pedidos enviados no portal ficam registrados em `solicitacoes_modulos`.
 
 ## Chat interno
 

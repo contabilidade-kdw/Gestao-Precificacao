@@ -1,13 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  createUserWithEmailAndPassword, onAuthStateChanged, signInWithEmailAndPassword,
-  signOut, updateProfile,
+  onAuthStateChanged, signOut,
 } from 'firebase/auth';
 import {
-  addDoc, adjustProductStock, approveQuote, assignQuoteNumber, authenticateDemo, cancelQuoteExceptionally, cancelQuoteOutOfTerm, collection, deleteClient, deleteDoc, deleteRejectedQuote, deleteStockReportProduct, doc, finalizeQuoteSale, getDemoAdmin, getDoc,
+  addDoc, adjustProductStock, approveQuote, assignQuoteNumber, authenticateDemo, cancelQuoteExceptionally, cancelQuoteOutOfTerm, collection, deleteClient, deleteDoc, deleteIndirectExpense, deleteRejectedQuote, deleteStockReportProduct, doc, finalizeQuoteSale, getDemoAdmin, getDoc,
   ensureFirebaseProfile, importStockBatch, importStockReportBatch, isQuoteExpired, listChatContacts, listChatConversations, listChatMessages, listClients, listHistoryActors, listProfiles, listStockReportProducts, onSnapshot, query, resetDemoData,
   cancelSaleInvoice, registerSaleInvoice, rejectQuote, sendChatMessage, where, writeBatch,
-  nextQuoteNumber, saveClient, serverTimestamp, setDoc, updateDoc,
+  nextQuoteNumber, saveClient, saveIndirectExpense, saveRateioParameters, serverTimestamp, setDoc, subscribeRateioData, updateDoc,
 } from './data.js';
 import {
   Activity, ArrowDownToLine, ArrowUpFromLine, BadgeDollarSign, Boxes, Building2,
@@ -24,9 +23,17 @@ import { parseQuotePdf } from './quoteImport.js';
 import { parseCnpjCardPdf } from './cnpjCardImport.js';
 import { loadDreAttachment, removeDreAttachment, saveDreAttachment } from './dreAttachments.js';
 import { FinishedProductsCatalog, MaterialsCatalog } from './StockCatalogs.jsx';
+import RateioExpensesPage from './DreExpensesPage.jsx';
+import HomePortal from './HomePortal.jsx';
+import ProtectedModuleRoute from './ProtectedModuleRoute.jsx';
+import { useModulosUsuario } from './useModulosUsuario.js';
 import {
   isInvoiceNumberProvided, isSaleInvoiceCancelled, isSaleInvoiceValidated, isValidInvoiceAccessKey,
 } from './invoiceAccessKey.js';
+import {
+  calculateProductUnitCost, DEFAULT_RATEIO_PARAMETERS, removeIndirectExpenseFromList,
+  suggestedSellingPrice, upsertIndirectExpense, useRateioIndireto,
+} from './rateioIndireto.js';
 
 const screens = [
   { id: 'painel', label: 'Painel de gestão', icon: LayoutDashboard },
@@ -44,6 +51,7 @@ const screens = [
 ];
 const permissionScreens = screens;
 const money = (value) => new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(Number(value) || 0);
+const suggestedPriceLabel = (value) => value == null ? 'Indisponível' : money(value);
 const stockQuantityFormatter = new Intl.NumberFormat('pt-BR', { maximumFractionDigits: 4 });
 const stockQuantityLabel = (value) => stockQuantityFormatter.format(Number(value) || 0);
 const dateLabel = (value) => {
@@ -65,7 +73,8 @@ const dateOnlyLabel = (value) => {
 const productDraftStorageKey = 'atrativa-new-product-draft';
 const emptyProductDraft = () => ({
   name: '', sku: '', stock: '0', description: '', purchaseCost: '0', laborCost: '0',
-  packagingCost: '0', otherCost: '0', monthlyVolume: '100', margin: '30', rateioEnabled: true,
+  packagingCost: '0', otherCost: '0', monthlyVolume: '100', productionHoursPerUnit: '0',
+  margin: '30', rateioEnabled: true,
 });
 const readProductDraft = () => {
   const savedDraft = sessionStorage.getItem(productDraftStorageKey);
@@ -497,58 +506,6 @@ async function exportQuotePdf(quote, onRun, sourceScreen = 'orcamentos') {
   });
 }
 
-function AuthScreen({ onDemoLogin }) {
-  const [signup, setSignup] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
-  async function submit(event) {
-    event.preventDefault();
-    const form = new FormData(event.currentTarget);
-    setBusy(true); setError('');
-    try {
-      const email = String(form.get('email')).trim();
-      const whatsappPhone = normalizePhone(form.get('whatsappPhone'));
-      const whatsappOptIn = form.get('whatsappOptIn') === 'on';
-      if (demoMode) {
-        await onDemoLogin({ email, name: String(form.get('name') || ''), whatsappPhone, whatsappOptIn, signup });
-        return;
-      }
-      if (signup) {
-        const credential = await createUserWithEmailAndPassword(
-          firebaseAuth,
-          email,
-          String(form.get('password')),
-        );
-        const name = String(form.get('name')).trim();
-        await updateProfile(credential.user, { displayName: name });
-        await ensureFirebaseProfile(credential.user, { name, whatsappPhone, whatsappOptIn });
-      } else {
-        const credential = await signInWithEmailAndPassword(
-          firebaseAuth,
-          email,
-          String(form.get('password')),
-        );
-        await ensureFirebaseProfile(credential.user);
-      }
-    } catch (issue) { setError(userError(issue)); }
-    finally { setBusy(false); }
-  }
-  return <main className="auth-page"><div className="auth-card">
-    <div className="brand-mark"><Activity size={25} /></div><p className="eyebrow">GESTÃO INTELIGENTE</p>
-    <h1>{signup ? 'Crie seu acesso' : 'Bem-vindo de volta'}</h1>
-    <p className="muted">{signup ? 'Após o cadastro, um administrador libera seu perfil.' : 'Entre para acessar seu espaço de gestão.'}</p>
-    {demoMode && <div className="quote-info demo-auth-note">Modo local: use admin@prisma.local para entrar como administrador ou darlan@prisma.local para acessar como analista. A senha é apenas demonstrativa.</div>}
-    <form onSubmit={submit} className="form-stack">
-      {signup && <><Field label="Nome completo"><input name="name" required autoComplete="name" /></Field><Field label="WhatsApp com DDI (opcional)"><input name="whatsappPhone" type="tel" placeholder="+55 11 99999-9999" autoComplete="tel" /></Field><label className="check-label"><input name="whatsappOptIn" type="checkbox" /> Aceito receber mensagens do chat pelo WhatsApp.</label></>}
-      <Field label="E-mail"><input name="email" type="email" required autoComplete="email" /></Field>
-      <Field label="Senha"><input name="password" type="password" required minLength="6" autoComplete={signup ? 'new-password' : 'current-password'} /></Field>
-      {error && <p className="error-text">{error}</p>}
-      <button className="primary-button full-button" disabled={busy}>{busy ? 'Aguarde…' : signup ? 'Criar acesso' : 'Entrar'}</button>
-    </form>
-    <button className="text-button" onClick={() => { setSignup(!signup); setError(''); }}>{signup ? 'Já tenho uma conta · Entrar' : 'Primeiro acesso? Criar conta'}</button>
-  </div><span className="auth-footer">Atrativa · Estoque, custos e precificação</span></main>;
-}
-
 function SetupNotice() {
   return <main className="setup-page"><div className="setup-card"><div className="brand-mark"><Activity size={25} /></div>
     <p className="eyebrow">CONFIGURAÇÃO NECESSÁRIA</p><h1>Configure Firebase e Supabase</h1>
@@ -562,15 +519,36 @@ function App() {
   const [profile, setProfile] = useState(null);
   const [loading, setLoading] = useState(true);
   const [screen, setScreen] = useState(() => sessionStorage.getItem('atrativa-active-screen') || 'painel');
+  const [pathname, setPathname] = useState(() => window.location.pathname);
+  const [accessNotice, setAccessNotice] = useState('');
+  const {
+    modulos: usuarioModulos,
+    carregando: modulosCarregando,
+    erro: modulosErro,
+  } = useModulosUsuario(user?.uid);
+  const handleModuleAccessDenied = useCallback((message) => {
+    setAccessNotice(message);
+    if (window.location.pathname !== '/') {
+      window.history.replaceState(null, '', '/');
+      setPathname('/');
+    }
+  }, []);
 
   useEffect(() => {
     sessionStorage.setItem('atrativa-active-screen', screen);
   }, [screen]);
 
+  useEffect(() => {
+    const onPopState = () => setPathname(window.location.pathname);
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
   const [products, setProducts] = useState([]);
   const [materials, setMaterials] = useState([]);
   const [materialMovements, setMaterialMovements] = useState([]);
   const [expenses, setExpenses] = useState([]);
+  const [rateioParameters, setRateioParameters] = useState(DEFAULT_RATEIO_PARAMETERS);
   const [auditLogs, setAuditLogs] = useState([]);
   const [dreReports, setDreReports] = useState([]);
   const [dreSettings, setDreSettings] = useState([]);
@@ -584,6 +562,7 @@ function App() {
   const [unreadMessages, setUnreadMessages] = useState([]);
   const [onlineUserIds, setOnlineUserIds] = useState([]);
   const [error, setError] = useState('');
+  const [presenceError, setPresenceError] = useState('');
  useEffect(() => {
     if (demoMode) {
       try {
@@ -642,9 +621,21 @@ function App() {
   }, []);
 
   useEffect(() => {
+    if (loading) return;
+    if (pathname !== '/' && pathname !== '/precificacao') {
+      window.history.replaceState(null, '', '/');
+      setPathname('/');
+    }
+  }, [loading, pathname]);
+
+  useEffect(() => {
+    if (user?.uid) setAccessNotice('');
+  }, [user?.uid]);
+
+  useEffect(() => {
     if (!user || !profile?.active) return undefined;
     const refs = {
-      products: collection(db, 'products'), expenses: collection(db, 'expenses'),
+      products: collection(db, 'products'),
       materials: collection(db, 'materials'), materialMovements: collection(db, 'materialMovements'),
       quotes: collection(db, 'quotes'), sales: collection(db, 'sales'),
       stockMovements: collection(db, 'stockMovements'), profiles: collection(db, 'profiles'),
@@ -659,7 +650,6 @@ function App() {
       watch(refs.products, setProducts, ['produtos', 'estoque', 'orcamentos', 'vendas', 'painel'].some(canSee)),
       watch(refs.materials, setMaterials, canSee('estoque') || canSee('produtos') || canSee('orcamentos') || canSee('painel')),
       watch(refs.materialMovements, setMaterialMovements, canSee('estoque')),
-      watch(refs.expenses, setExpenses, canSee('produtos') || canSee('estoque') || canSee('orcamentos') || canSee('painel')),
       watch(refs.quotes, setQuotes, canSee('orcamentos') || canSee('painel') || canSee('historico')),
       watch(refs.sales, setSales, canSee('vendas') || canSee('faturamento') || canSee('painel') || canSee('historico')),
       watch(refs.stockMovements, setMovements, canSee('estoque') || canSee('painel') || canSee('historico')),
@@ -672,6 +662,19 @@ function App() {
     ];
     return () => unsubscribers.forEach((unsubscribe) => unsubscribe());
   }, [user, profile]);
+
+  useEffect(() => {
+    const userId = user?.uid;
+    if (!userId || !profile?.active) {
+      setExpenses([]);
+      setRateioParameters(DEFAULT_RATEIO_PARAMETERS);
+      return undefined;
+    }
+    return subscribeRateioData(userId, ({ expenses: currentExpenses, parameters }) => {
+      setExpenses(currentExpenses);
+      setRateioParameters(parameters);
+    }, (issue) => setError(userError(issue)));
+  }, [user?.uid, profile?.active]);
 
   useEffect(() => {
     if (!user?.uid || !profile?.active) {
@@ -721,16 +724,17 @@ function App() {
     const canUseChat = profile?.role === 'admin' || profile?.permissions?.includes('chat');
     if (!user || !profile?.active || !canUseChat || !realtimeSupabase || demoMode) {
       setOnlineUserIds([]);
+      setPresenceError('');
       return undefined;
     }
 
     let active = true;
-    const channel = realtimeSupabase.channel('app-presence', {
-      config: { presence: { key: user.uid } },
-    });
-    const updateOnlineUsers = () => {
+    let channel;
+    let retryTimer;
+    let retryCount = 0;
+    const updateOnlineUsers = (presenceChannel) => {
       const onlineIds = new Set();
-      Object.values(channel.presenceState()).forEach((presences) => {
+      Object.values(presenceChannel.presenceState()).forEach((presences) => {
         presences.forEach((presence) => {
           if (typeof presence.userId === 'string') onlineIds.add(presence.userId);
         });
@@ -738,25 +742,61 @@ function App() {
       if (active) setOnlineUserIds(Array.from(onlineIds));
     };
 
-    channel
-      .on('presence', { event: 'sync' }, updateOnlineUsers)
-      .subscribe((status, issue) => {
-        if (!active) return;
-        if (status === 'SUBSCRIBED') {
-          channel.track({ userId: user.uid }).then((trackingStatus) => {
-            if (active && trackingStatus !== 'ok') {
-              setError(userError(new Error(`Não foi possível registrar sua presença (${trackingStatus}).`)));
-            }
-          }).catch((trackingError) => {
-            if (active) setError(userError(trackingError));
-          });
-        } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
-          setError(userError(issue || new Error(`Não foi possível sincronizar a presença (${status}).`)));
-        }
+    const retryPresence = (presenceChannel, issue, status) => {
+      if (retryTimer) return;
+      retryCount += 1;
+      if (retryCount >= 3) {
+        setPresenceError(userError(issue || new Error(`Não foi possível sincronizar a presença (${status}).`)));
+      }
+      const delay = Math.min(1000 * (2 ** (retryCount - 1)), 30000);
+      retryTimer = setTimeout(() => {
+        retryTimer = null;
+        if (!active || channel !== presenceChannel) return;
+        void realtimeSupabase.removeChannel(presenceChannel).then(() => {
+          if (active && channel === presenceChannel) connectPresence();
+        }).catch((removeError) => {
+          if (active) retryPresence(presenceChannel, removeError, status);
+        });
+      }, delay);
+    };
+
+    const connectPresence = () => {
+      if (!active) return;
+      const presenceChannel = realtimeSupabase.channel('app-presence', {
+        config: { presence: { key: user.uid } },
       });
+      channel = presenceChannel;
+      presenceChannel
+        .on('presence', { event: 'sync' }, () => updateOnlineUsers(presenceChannel))
+        .subscribe((status, issue) => {
+          if (!active || channel !== presenceChannel) return;
+          if (status === 'SUBSCRIBED') {
+            retryCount = 0;
+            setPresenceError('');
+            if (retryTimer) {
+              clearTimeout(retryTimer);
+              retryTimer = null;
+            }
+            updateOnlineUsers(presenceChannel);
+            presenceChannel.track({ userId: user.uid }).then((trackingStatus) => {
+              if (active && trackingStatus !== 'ok') {
+                retryPresence(presenceChannel, new Error(`Não foi possível registrar sua presença (${trackingStatus}).`), trackingStatus);
+              }
+            }).catch((trackingError) => {
+              if (active) retryPresence(presenceChannel, trackingError, 'CHANNEL_ERROR');
+            });
+          } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+            setOnlineUserIds([]);
+            retryPresence(presenceChannel, issue, status);
+          }
+        });
+    };
+
+    connectPresence();
 
     return () => {
       active = false;
+      if (retryTimer) clearTimeout(retryTimer);
       void realtimeSupabase.removeChannel(channel);
     };
   }, [user?.uid, profile?.active, profile?.role, profile?.permissions]);
@@ -766,6 +806,9 @@ function App() {
   useEffect(() => {
     if (visibleScreens.length && !visibleScreens.some((item) => item.id === screen)) setScreen(visibleScreens[0].id);
   }, [allowed, screen, visibleScreens]);
+  const activeDreReportId = dreSettings.find((item) => item.id === 'active')?.reportId || '';
+  const activeDreReport = dreReports.find((item) => item.id === activeDreReportId) || null;
+  const rateio = useRateioIndireto({ expenses, activeDreReport, parameters: rateioParameters });
 
   async function logout() {
     if (demoMode) {
@@ -784,8 +827,32 @@ function App() {
 
   if ((!supabaseConfigured || !firebaseConfigured) && !demoMode) return <SetupNotice />;
   if (loading) return <div className="loading-screen"><div className="spinner" />Carregando seu espaço…</div>;
-  if (!user) return <AuthScreen onDemoLogin={demoLogin} />;
-  if (!profile?.active) return <main className="setup-page"><div className="setup-card"><div className="brand-mark"><ShieldCheck size={25} /></div><p className="eyebrow">ACESSO PENDENTE</p><h1>Olá, {profile?.name || user.email}</h1><p className="muted">{profile ? 'Seu cadastro foi recebido. Um administrador precisa ativar seu perfil e conceder as telas permitidas.' : 'Seu usuário não possui um perfil cadastrado. Peça ao administrador para verificar seu acesso.'}</p>{error && <p className="error-text" role="alert">{error}</p>}<button className="secondary-button" onClick={logout}><LogOut size={16} /> Sair</button></div></main>;
+  const portalProps = {
+    onDemoLogin: demoLogin,
+    demoMode,
+    formatError: userError,
+    user,
+    profile,
+    modulos: usuarioModulos,
+    modulosLoading: modulosCarregando,
+    modulosError: modulosErro ? userError(modulosErro) : '',
+    onLogout: logout,
+    accessNotice,
+    onClearAccessNotice: () => setAccessNotice(''),
+  };
+  if (pathname !== '/precificacao') return <HomePortal {...portalProps} />;
+  const protectedModuleProps = {
+    modulo: 'precificacao',
+    user,
+    profile,
+    modulos: usuarioModulos,
+    carregando: modulosCarregando,
+    erro: modulosErro,
+    onDenied: handleModuleAccessDenied,
+  };
+  if (!user || !profile?.active || modulosCarregando || modulosErro || !usuarioModulos.includes('precificacao')) {
+    return <ProtectedModuleRoute {...protectedModuleProps} />;
+  }
 
   const currentScreen = screens.find((item) => item.id === screen);
   async function run(action, onFailure, auditEvent) {
@@ -816,8 +883,6 @@ function App() {
     }
     return true;
   }
-  const activeDreReportId = dreSettings.find((item) => item.id === 'active')?.reportId || '';
-  const activeDreReport = dreReports.find((item) => item.id === activeDreReportId) || null;
   const sharedProps = {
     products, materials, materialMovements, expenses, quotes, customers, sales, movements, stockReportMovements,
     stockReportProducts, profiles, auditLogs, profile, user, onRun: run, dreReports, activeDreReport,
@@ -826,10 +891,12 @@ function App() {
     )),
     onCustomersChanged: setCustomers,
     onNavigate: setScreen,
-    activeDreReportId, unreadMessages, onlineUserIds,
-    productCost: (product) => productCost(product, products, expenses, activeDreReport, materials),
+    onIndirectExpenseSaved: (savedExpense) => setExpenses((current) => upsertIndirectExpense(current, savedExpense)),
+    onIndirectExpenseDeleted: (expenseId) => setExpenses((current) => removeIndirectExpenseFromList(current, expenseId)),
+    activeDreReportId, unreadMessages, onlineUserIds, rateio, rateioParameters,
+    productCost: (product) => productCost(product, products, expenses, activeDreReport, materials, rateio),
   };
-  return <div className="app-shell">
+  return <ProtectedModuleRoute {...protectedModuleProps}><div className="app-shell">
     <aside className="sidebar">
 
       <div className="nav-caption">MENU PRINCIPAL</div>
@@ -839,6 +906,7 @@ function App() {
     <main className="main-area"><header className={`topbar ${screen === 'cadastro-produto' ? 'composition-topbar' : ''}`}><div><p className="breadcrumb">Atrativa <span>/</span> {currentScreen?.label}</p><h1>{currentScreen?.label}</h1></div><div className="topbar-meta"><span className="live-dot" />{demoMode ? 'Demonstração local' : 'Dados sincronizados'}<ChevronDown size={15} /></div></header>
       {demoMode && <div className="demo-banner"><span>Modo demonstração · os dados ficam salvos somente neste navegador.</span><button className="text-button" onClick={() => { if (window.confirm('Restaurar os dados de exemplo? Isso substituirá os dados locais atuais.')) resetDemoData(); }}>Restaurar dados de exemplo</button></div>}
       {error && <div className="alert-error"><span>{error}</span><button onClick={() => setError('')} aria-label="Fechar"><X size={16} /></button></div>}
+      {presenceError && <div className="alert-error"><span>{presenceError}</span><button onClick={() => setPresenceError('')} aria-label="Fechar"><X size={16} /></button></div>}
       <div className="page-content"><FinishedProductsCatalog {...sharedProps} screen={screen} onScreenChange={setScreen} />
         {screen === 'painel' && <Dashboard {...sharedProps} />}
         {screen === 'produtos' && <ProductsPage {...sharedProps} hideProductCatalog />}
@@ -847,21 +915,21 @@ function App() {
         {screen === 'orcamentos' && <QuotesPage {...sharedProps} />}
         {screen === 'vendas' && <SalesPage {...sharedProps} />}
         {screen === 'faturamento' && <BillingPage {...sharedProps} />}
-        {screen === 'despesas' && <DreExpensesPage {...sharedProps} />}
+        {screen === 'despesas' && <RateioExpensesPage {...sharedProps} />}
         {screen === 'historico' && <HistoryPage {...sharedProps} />}
         {screen === 'chat' && <ChatPage {...sharedProps} />}
         {screen === 'perfis' && <ProfilesPage {...sharedProps} />}
       </div>
     </main>
-  </div>;
+  </div></ProtectedModuleRoute>;
 }
 
-function Dashboard({ products, materials = [], expenses, quotes, sales, activeDreReport }) {
+function Dashboard({ products, materials = [], expenses, quotes, sales, activeDreReport, rateio }) {
   const [belowCostOnly, setBelowCostOnly] = useState(false);
   const belowCostSales = sales.filter((sale) => Number(sale.unitPrice) < Number(sale.unitCost));
   const filteredSales = (belowCostOnly ? belowCostSales : sales)
     .slice().sort((a, b) => timeValue(b.createdAt) - timeValue(a.createdAt));
-  const stockValue = products.reduce((sum, product) => sum + (Number(product.stock) || 0) * productCost(product, products, expenses, activeDreReport, materials), 0);
+  const stockValue = products.reduce((sum, product) => sum + (Number(product.stock) || 0) * productCost(product, products, expenses, activeDreReport, materials, rateio), 0);
   const totalSold = sales.reduce((sum, sale) => sum + (Number(sale.total) || 0), 0);
   const effective = quotes.filter((quote) => quote.status === 'effective').length;
   const pending = quotes.filter((quote) => ['pending', 'approved'].includes(quote.status)).length;
@@ -1274,7 +1342,7 @@ function SalesTable({ sales, empty = 'Nenhum registro.', onChat, canChatShare = 
   </tbody></table></div>;
 }
 
-function ProductsPage({ products, materials = [], expenses, onRun, activeDreReport, user, profile, hideProductCatalog = false }) {
+function ProductsPage({ products, materials = [], expenses, onRun, onIndirectExpenseSaved, onIndirectExpenseDeleted, activeDreReport, user, profile, rateio, hideProductCatalog = false }) {
   const [newProductDraft, setNewProductDraft] = useState(readProductDraft);
   const [modal, setModal] = useState(() => sessionStorage.getItem(productDraftStorageKey) !== null);
   const [expenseModal, setExpenseModal] = useState(false);
@@ -1305,7 +1373,7 @@ function ProductsPage({ products, materials = [], expenses, onRun, activeDreRepo
   }
   async function saveProduct(event) {
     event.preventDefault(); const data = new FormData(event.currentTarget);
-    const details = { name: String(data.get('name')).trim(), sku: String(data.get('sku')).trim(), description: String(data.get('description')).trim(), purchaseCost: asNumber(data.get('purchaseCost')), laborCost: asNumber(data.get('laborCost')), packagingCost: asNumber(data.get('packagingCost')), otherCost: asNumber(data.get('otherCost')), monthlyVolume: Math.max(1, asNumber(data.get('monthlyVolume'))), rateioEnabled: data.get('rateioEnabled') === 'on', margin: Math.max(0, asNumber(data.get('margin'))) };
+    const details = { name: String(data.get('name')).trim(), sku: String(data.get('sku')).trim(), description: String(data.get('description')).trim(), purchaseCost: asNumber(data.get('purchaseCost')), laborCost: asNumber(data.get('laborCost')), packagingCost: asNumber(data.get('packagingCost')), otherCost: asNumber(data.get('otherCost')), monthlyVolume: Math.max(1, asNumber(data.get('monthlyVolume'))), productionHoursPerUnit: Math.max(0, asNumber(data.get('productionHoursPerUnit'))), rateioEnabled: data.get('rateioEnabled') === 'on', margin: Math.max(0, asNumber(data.get('margin'))) };
     await onRun(async () => {
       if (editingProduct) {
         await updateDoc(doc(db, 'products', editingProduct.id), details);
@@ -1329,31 +1397,46 @@ function ProductsPage({ products, materials = [], expenses, onRun, activeDreRepo
   }
   async function saveExpense(event) {
     event.preventDefault(); const data = new FormData(event.currentTarget);
-    const expense = { name: String(data.get('name')).trim(), amount: asNumber(data.get('amount')), includedInAllocation: data.get('includedInAllocation') === 'on' };
+    const expense = {
+      description: String(data.get('name')).trim(),
+      category: String(data.get('category') || 'Administrativo'),
+      amount: asNumber(data.get('amount')),
+      includedInAllocation: data.get('includedInAllocation') === 'on',
+    };
     await onRun(async () => {
-      if (editingExpense) await updateDoc(doc(db, 'expenses', editingExpense.id), expense);
-      else await addDoc(collection(db, 'expenses'), { ...expense, createdAt: serverTimestamp() });
+      const savedExpense = await saveIndirectExpense(expense, user.uid, editingExpense?.id || '');
+      onIndirectExpenseSaved(savedExpense);
       setExpenseModal(false);
       setEditingExpense(null);
-    }, undefined, { action: editingExpense ? 'update' : 'create', entity: 'expense', entityId: editingExpense?.id, sourceScreen: 'produtos', summary: `${editingExpense ? 'Atualizou' : 'Cadastrou'} a despesa "${expense.name}".` });
+      return savedExpense;
+    }, undefined, { action: editingExpense ? 'update' : 'create', entity: 'expense', entityId: editingExpense?.id, sourceScreen: 'produtos', summary: `${editingExpense ? 'Atualizou' : 'Cadastrou'} a despesa "${expense.description}".` });
   }
   async function removeProduct(product) {
     if (Number(product.stock) > 0) { await onRun(async () => { throw new Error('Zere o estoque antes de excluir este produto.'); }); return; }
     if (!window.confirm(`Excluir ${product.name}?`)) return;
     await onRun(() => deleteDoc(doc(db, 'products', product.id)), undefined, { action: 'delete', entity: 'product', entityId: product.id, sourceScreen: 'produtos', summary: `Excluiu o produto "${product.name}".` });
   }
-  async function toggleExpense(expense) { await onRun(() => updateDoc(doc(db, 'expenses', expense.id), { includedInAllocation: !expense.includedInAllocation }), undefined, { action: 'allocation', entity: 'expense', entityId: expense.id, sourceScreen: 'produtos', summary: `${expense.includedInAllocation ? 'Removeu' : 'Incluiu'} "${expense.name}" do rateio.` }); }
-  async function removeExpense(expense) {
-    if (!window.confirm(`Excluir a despesa "${expense.name}"?`)) return;
-    await onRun(() => deleteDoc(doc(db, 'expenses', expense.id)), undefined, { action: 'delete', entity: 'expense', entityId: expense.id, sourceScreen: 'produtos', summary: `Excluiu a despesa "${expense.name}".` });
+  async function toggleExpense(expense) {
+    await onRun(async () => {
+      const savedExpense = await saveIndirectExpense({ ...expense, includedInAllocation: !expense.includedInAllocation }, user.uid, expense.id);
+      onIndirectExpenseSaved(savedExpense);
+      return savedExpense;
+    }, undefined, { action: 'allocation', entity: 'expense', entityId: expense.id, sourceScreen: 'produtos', summary: `${expense.includedInAllocation ? 'Removeu' : 'Incluiu'} "${expense.description}" do rateio.` });
   }
-  const updatedProducts = products.map((product) => ({ ...product, unitCost: productCost(product, products, expenses, activeDreReport, materials) }));
+  async function removeExpense(expense) {
+    if (!window.confirm(`Excluir a despesa "${expense.description}"?`)) return;
+    await onRun(async () => {
+      await deleteIndirectExpense(expense.id, user.uid);
+      onIndirectExpenseDeleted(expense.id);
+    }, undefined, { action: 'delete', entity: 'expense', entityId: expense.id, sourceScreen: 'produtos', summary: `Excluiu a despesa "${expense.description}".` });
+  }
+  const updatedProducts = products.map((product) => ({ ...product, unitCost: productCost(product, products, expenses, activeDreReport, materials, rateio) }));
   return <>{hideProductCatalog
     ? <div className="action-row"><div><h2>Custos operacionais e indiretos</h2><p className="muted">Despesas usadas no rateio dos custos dos produtos acabados.</p></div><button className="secondary-button" onClick={() => { setEditingExpense(null); setExpenseModal(true); }}><CircleDollarSign size={16} /> Despesas indiretas</button></div>
     : <div className="action-row"><div><h2>Produtos cadastrados</h2><p className="muted">Composição do custo unitário e despesas rateadas.</p></div><div className="button-group"><button className="secondary-button" onClick={() => { setEditingExpense(null); setExpenseModal(true); }}><CircleDollarSign size={16} /> Despesas indiretas</button><button className="primary-button" onClick={openNewProductModal}><Plus size={17} /> Novo produto</button></div></div>}
-    {!hideProductCatalog && <><div className="cost-note"><BadgeDollarSign size={19} /><p><strong>Como funciona o rateio:</strong> despesas manuais selecionadas e contas indiretas habilitadas do DRE são distribuídas entre os produtos habilitados, proporcionalmente ao custo direto mensal estimado (custo direto × volume mensal). O custo unitário inclui a parcela alocada. Contas diretas do DRE ficam visíveis para conferência e não são somadas automaticamente aos custos cadastrados por produto.</p></div>
-    <section className="panel table-panel"><div className="table-wrap"><table><thead><tr><th>Produto</th><th>Estoque</th><th>Composição direta</th><th>Rateio / un.</th><th>Custo unitário</th><th>Preço sugerido</th><th></th></tr></thead><tbody>
-      {updatedProducts.map((item) => { const share = Number(item.unitCost) - directCost(item, materials); return <tr key={item.id}><td><strong>{item.name}</strong><small className="table-sub">{item.sku || 'Sem código'}</small></td><td>{item.stock} un.</td><td>{money(directCost(item, materials))}</td><td>{item.rateioEnabled ? money(share) : '—'}</td><td><strong>{money(item.unitCost)}</strong></td><td><span className="price-pill">{money(Number(item.unitCost) * (1 + Number(item.margin || 0) / 100))}</span></td><td><div className="button-group"><button className="icon-button" title="Editar produto" aria-label={`Editar ${item.name}`} onClick={() => { setEditingProduct(item); setModal(true); }}><Pencil size={15} /></button><button className="text-button danger-text" onClick={() => removeProduct(item)}>Excluir</button></div></td></tr>; })}
+    {!hideProductCatalog && <><div className="cost-note"><BadgeDollarSign size={19} /><p><strong>Como funciona o rateio:</strong> despesas manuais e contas indiretas habilitadas do DRE são aplicadas conforme o método padrão da tela Despesas e DRE. No método por hora, o custo-hora é multiplicado pelas horas informadas por unidade; no método percentual, a taxa de despesas entra no divisor do preço sugerido. Contas diretas do DRE não são somadas aos custos dos produtos.</p></div>
+    <section className="panel table-panel"><div className="table-wrap"><table><thead><tr><th>Produto</th><th>Estoque</th><th>Composição direta</th><th>{rateio.metodo_rateio_padrao === 'percentage' ? 'Taxa / venda' : 'Rateio / un.'}</th><th>Custo unitário</th><th>Preço sugerido</th><th></th></tr></thead><tbody>
+      {updatedProducts.map((item) => { const share = Number(item.unitCost) - directCost(item, materials); return <tr key={item.id}><td><strong>{item.name}</strong><small className="table-sub">{item.sku || 'Sem código'}</small></td><td>{item.stock} un.</td><td>{money(directCost(item, materials))}</td><td>{!item.rateioEnabled ? '—' : rateio.metodo_rateio_padrao === 'percentage' ? `${rateio.percentual_despesa_fixa.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}%` : money(share)}</td><td><strong>{money(item.unitCost)}</strong></td><td><span className="price-pill">{suggestedPriceLabel(suggestedSellingPrice(item.unitCost, item.margin, rateio))}</span></td><td><div className="button-group"><button className="icon-button" title="Editar produto" aria-label={`Editar ${item.name}`} onClick={() => { setEditingProduct(item); setModal(true); }}><Pencil size={15} /></button><button className="text-button danger-text" onClick={() => removeProduct(item)}>Excluir</button></div></td></tr>; })}
     </tbody></table>{!products.length && <div className="empty-state"><Package size={26} /><p>Cadastre seu primeiro produto para compor os custos.</p></div>}</div></section></>}
     <section className="panel expense-panel"><div className="panel-heading"><div><h2>Despesas indiretas</h2><p className="muted">Despesas manuais e valores indiretos do DRE selecionados para rateio.</p></div><strong className="expense-total">{money(allocatedExpenses)} <small>média mensal incluída no rateio</small></strong></div>
       {expenses.length ? <div className="expense-list">{expenses.map((expense) => <div className="expense-row" key={expense.id}><div><strong>{expense.name}</strong><small>{expense.includedInAllocation ? 'Rateio ativo' : 'Fora do rateio'}</small></div><strong>{money(expense.amount)}</strong><button className={`switch ${expense.includedInAllocation ? 'on' : ''}`} onClick={() => toggleExpense(expense)} aria-label="Alternar inclusão no rateio"><span /></button><button className="icon-button" title="Editar despesa" aria-label={`Editar ${expense.name}`} onClick={() => { setEditingExpense(expense); setExpenseModal(true); }}><Pencil size={14} /></button><button className="icon-button danger-text" title="Excluir despesa" aria-label={`Excluir ${expense.name}`} onClick={() => removeExpense(expense)}><X size={15} /></button></div>)}</div> : <p className="muted">Nenhuma despesa cadastrada.</p>}
@@ -1367,10 +1450,10 @@ function ProductsPage({ products, materials = [], expenses, onRun, activeDreRepo
       <Field label="Nome do produto"><input name="name" required defaultValue={editingProduct ? editingProduct.name || '' : newProductDraft.name} /></Field><div className="field-grid"><Field label="Código / SKU"><input name="sku" defaultValue={editingProduct ? editingProduct.sku || '' : newProductDraft.sku} /></Field>{!editingProduct && <Field label="Estoque inicial (un.)"><input name="stock" type="number" min="0" step="1" defaultValue={newProductDraft.stock} required /></Field>}</div>
       <Field label="Descrição"><input name="description" defaultValue={editingProduct ? editingProduct.description || '' : newProductDraft.description} /></Field><div className="form-section-label">Composição do custo unitário</div>
       <div className="field-grid two"><Field label="Matéria-prima / compra (R$)"><input name="purchaseCost" type="number" min="0" step="0.01" defaultValue={editingProduct ? editingProduct.purchaseCost ?? 0 : newProductDraft.purchaseCost} /></Field><Field label="Mão de obra (R$)"><input name="laborCost" type="number" min="0" step="0.01" defaultValue={editingProduct ? editingProduct.laborCost ?? 0 : newProductDraft.laborCost} /></Field><Field label="Embalagem (R$)"><input name="packagingCost" type="number" min="0" step="0.01" defaultValue={editingProduct ? editingProduct.packagingCost ?? 0 : newProductDraft.packagingCost} /></Field><Field label="Outros custos diretos (R$)"><input name="otherCost" type="number" min="0" step="0.01" defaultValue={editingProduct ? editingProduct.otherCost ?? 0 : newProductDraft.otherCost} /></Field></div>
-      <div className="field-grid"><Field label="Volume mensal estimado (un.)"><input name="monthlyVolume" type="number" min="1" step="1" defaultValue={editingProduct ? editingProduct.monthlyVolume ?? 100 : newProductDraft.monthlyVolume} required /></Field><Field label="Margem desejada (%)"><input name="margin" type="number" min="0" step="0.1" defaultValue={editingProduct ? editingProduct.margin ?? 30 : newProductDraft.margin} /></Field></div>
+      <div className="field-grid"><Field label="Volume mensal estimado (un.)"><input name="monthlyVolume" type="number" min="1" step="1" defaultValue={editingProduct ? editingProduct.monthlyVolume ?? 100 : newProductDraft.monthlyVolume} required /></Field><Field label="Horas de produção por unidade"><input name="productionHoursPerUnit" type="number" min="0" step="0.01" defaultValue={editingProduct ? editingProduct.productionHoursPerUnit ?? 0 : newProductDraft.productionHoursPerUnit} /></Field><Field label="Margem desejada (%)"><input name="margin" type="number" min="0" step="0.1" defaultValue={editingProduct ? editingProduct.margin ?? 30 : newProductDraft.margin} /></Field></div>
       <label className="check-label"><input name="rateioEnabled" type="checkbox" defaultChecked={editingProduct ? editingProduct.rateioEnabled : newProductDraft.rateioEnabled} /> Incluir despesas rateadas no custo</label><div className="modal-actions"><button type="button" className="secondary-button" onClick={closeProductModal}>Cancelar</button><button className="primary-button"><Plus size={16} /> {editingProduct ? 'Salvar alterações' : 'Salvar produto'}</button></div>
     </form></Modal>}
-    {expenseModal && <Modal title={editingExpense ? 'Editar despesa indireta' : 'Adicionar despesa indireta'} onClose={() => { setExpenseModal(false); setEditingExpense(null); }}><form className="modal-form" onSubmit={saveExpense}><p className="muted">Informe o valor mensal. Você poderá habilitar ou desabilitar o rateio na lista.</p><Field label="Descrição da despesa"><input name="name" placeholder="Ex.: aluguel, energia, contabilidade" required defaultValue={editingExpense?.name || ''} /></Field><Field label="Valor mensal (R$)"><input name="amount" type="number" min="0.01" step="0.01" required defaultValue={editingExpense?.amount ?? ''} /></Field><label className="check-label"><input name="includedInAllocation" type="checkbox" defaultChecked={editingExpense ? editingExpense.includedInAllocation : true} /> Incluir no rateio de custos</label><div className="modal-actions"><button type="button" className="secondary-button" onClick={() => { setExpenseModal(false); setEditingExpense(null); }}>Cancelar</button><button className="primary-button"><Plus size={16} /> {editingExpense ? 'Salvar alterações' : 'Salvar despesa'}</button></div></form></Modal>}
+    {expenseModal && <Modal title={editingExpense ? 'Editar despesa indireta' : 'Adicionar despesa indireta'} onClose={() => { setExpenseModal(false); setEditingExpense(null); }}><form className="modal-form" onSubmit={saveExpense}><p className="muted">Informe o valor mensal. Você poderá habilitar ou desabilitar o rateio na lista.</p><Field label="Descrição da despesa"><input name="name" placeholder="Ex.: aluguel, energia, contabilidade" required defaultValue={editingExpense?.description || editingExpense?.name || ''} /></Field><Field label="Categoria"><select name="category" defaultValue={editingExpense?.category || 'Administrativo'}>{['Estrutura/Aluguel', 'Folha/Pró-labore', 'Utilidades', 'Manutenção/Consumo', 'Administrativo'].map((category) => <option value={category} key={category}>{category}</option>)}</select></Field><Field label="Valor mensal (R$)"><input name="amount" type="number" min="0.01" step="0.01" required defaultValue={editingExpense?.amount ?? ''} /></Field><label className="check-label"><input name="includedInAllocation" type="checkbox" defaultChecked={editingExpense ? editingExpense.includedInAllocation : true} /> Incluir no rateio de custos</label><div className="modal-actions"><button type="button" className="secondary-button" onClick={() => { setExpenseModal(false); setEditingExpense(null); }}>Cancelar</button><button className="primary-button"><Plus size={16} /> {editingExpense ? 'Salvar alterações' : 'Salvar despesa'}</button></div></form></Modal>}
   </>;
 }
 
@@ -1388,25 +1471,16 @@ function directCost(product, materials = []) {
   return ['purchaseCost', 'laborCost', 'packagingCost', 'otherCost'].reduce((sum, key) => sum + (Number(product[key]) || 0), 0);
 }
 
-function productCost(product, products, expenses, dreReport, materials = []) {
+function productCost(product, products, expenses, dreReport, materials = [], rateio = {}) {
   const baseCost = directCost(product, materials);
-  if (product.status === 'inactive' || product.status === 'draft'
-    || !product.rateioEnabled || Number(product.monthlyVolume) <= 0) return baseCost;
-  const manualExpenses = expenses.filter((item) => item.includedInAllocation).reduce((sum, item) => sum + (Number(item.amount) || 0), 0);
-  const dreExpenses = (dreReport?.accounts || [])
-    .filter((item) => item.type === 'indirect' && item.includedInAllocation)
-    .reduce((sum, item) => sum + (Number(item.monthlyAverage) || 0), 0);
-  const totalExpenses = manualExpenses + dreExpenses;
-  const totalWeight = products.filter((item) => item.status !== 'inactive' && item.status !== 'draft' && item.rateioEnabled && Number(item.monthlyVolume) > 0)
-    .reduce((sum, item) => sum + directCost(item, materials) * Number(item.monthlyVolume), 0);
-  return baseCost + (totalWeight > 0 ? totalExpenses * baseCost / totalWeight : 0);
+  return calculateProductUnitCost(product, baseCost, rateio);
 }
 
 const STOCK_IMPORT_CHUNK_SIZE = 200;
 const STOCK_REPORT_PRODUCT_CHUNK_SIZE = 200;
 const STOCK_REPORT_MOVEMENT_CHUNK_SIZE = 400;
 
-function StockPage({ products, materials = [], materialMovements = [], expenses, movements, stockReportMovements, stockReportProducts, onRun, user, profile, activeDreReport }) {
+function StockPage({ products, materials = [], materialMovements = [], expenses, movements, stockReportMovements, stockReportProducts, onRun, user, profile, activeDreReport, rateio }) {
   const [modal, setModal] = useState(false);
   const [manualProductModal, setManualProductModal] = useState(false);
   const [stockProductDetail, setStockProductDetail] = useState(null);
@@ -1639,7 +1713,7 @@ function StockPage({ products, materials = [], materialMovements = [], expenses,
 
     return visibleStockProducts.filter((product) => {
       const stockQty = Number(product.stock) || 0;
-      const stockTotalCost = stockQty * productCost(product, products, expenses, activeDreReport, materials);
+      const stockTotalCost = stockQty * productCost(product, products, expenses, activeDreReport, materials, rateio);
       const createdDate = dateFilterValue(product.createdAt);
 
       const movementMatches = !reportMovementFilter
@@ -1713,6 +1787,7 @@ function StockPage({ products, materials = [], materialMovements = [], expenses,
       packagingCost: asNumber(data.get('packagingCost')),
       otherCost: asNumber(data.get('otherCost')),
       monthlyVolume: Math.max(1, asNumber(data.get('monthlyVolume'))),
+      productionHoursPerUnit: Math.max(0, asNumber(data.get('productionHoursPerUnit'))),
       rateioEnabled: data.get('rateioEnabled') === 'on',
       margin: Math.max(0, asNumber(data.get('margin'))),
     };
@@ -1784,6 +1859,7 @@ function StockPage({ products, materials = [], materialMovements = [], expenses,
       packagingCost: asNumber(data.get('packagingCost')),
       otherCost: asNumber(data.get('otherCost')),
       monthlyVolume: Math.max(1, asNumber(data.get('monthlyVolume'))),
+      productionHoursPerUnit: Math.max(0, asNumber(data.get('productionHoursPerUnit'))),
       rateioEnabled: data.get('rateioEnabled') === 'on',
       margin: Math.max(0, asNumber(data.get('margin'))),
       stock: initialStock,
@@ -2107,12 +2183,12 @@ function StockPage({ products, materials = [], materialMovements = [], expenses,
           <Field label="Embalagem (R$)"><input name="packagingCost" type="number" min="0" step="0.01" defaultValue={stockProductDetail.packagingCost ?? 0} /></Field>
           <Field label="Outros custos diretos (R$)"><input name="otherCost" type="number" min="0" step="0.01" defaultValue={stockProductDetail.otherCost ?? 0} /></Field>
         </div>
-        <div className="field-grid"><Field label="Volume mensal estimado (un.)"><input name="monthlyVolume" type="number" min="1" step="1" required defaultValue={stockProductDetail.monthlyVolume ?? 100} /></Field><Field label="Margem desejada (%)"><input name="margin" type="number" min="0" step="0.1" defaultValue={stockProductDetail.margin ?? 30} /></Field></div>
+        <div className="field-grid"><Field label="Volume mensal estimado (un.)"><input name="monthlyVolume" type="number" min="1" step="1" required defaultValue={stockProductDetail.monthlyVolume ?? 100} /></Field><Field label="Horas de produção por unidade"><input name="productionHoursPerUnit" type="number" min="0" step="0.01" defaultValue={stockProductDetail.productionHoursPerUnit ?? 0} /></Field><Field label="Margem desejada (%)"><input name="margin" type="number" min="0" step="0.1" defaultValue={stockProductDetail.margin ?? 30} /></Field></div>
         <label className="check-label"><input name="rateioEnabled" type="checkbox" defaultChecked={Boolean(stockProductDetail.rateioEnabled)} /> Incluir despesas rateadas no custo</label>
         <div className="field-grid stock-product-readonly">
           <Field label="Estoque atual (un.)"><input value={stockQuantityLabel(stockProductDetail.stock)} readOnly /></Field>
-          <Field label="Custo unitário atual"><input value={money(productCost(stockProductDetail, products, expenses, activeDreReport, materials))} readOnly /></Field>
-          <Field label="Preço sugerido atual"><input value={money(productCost(stockProductDetail, products, expenses, activeDreReport, materials) * (1 + Number(stockProductDetail.margin || 0) / 100))} readOnly /></Field>
+          <Field label="Custo unitário atual"><input value={money(productCost(stockProductDetail, products, expenses, activeDreReport, materials, rateio))} readOnly /></Field>
+          <Field label="Preço sugerido atual"><input value={suggestedPriceLabel(suggestedSellingPrice(productCost(stockProductDetail, products, expenses, activeDreReport, materials, rateio), stockProductDetail.margin, rateio))} readOnly /></Field>
           <Field label="Cadastrado em"><input value={dateOnlyLabel(dateFilterValue(stockProductDetail.createdAt))} readOnly /></Field>
         </div>
         <p className="muted stock-detail-note">O saldo é atualizado por movimentações de estoque; altere-o pelo botão Movimentar estoque.</p>
@@ -2166,6 +2242,7 @@ function StockPage({ products, materials = [], materialMovements = [], expenses,
           <Field label="Embalagem (R$)"><input name="packagingCost" type="number" min="0" step="0.01" defaultValue="0" /></Field>
           <Field label="Outros custos diretos (R$)"><input name="otherCost" type="number" min="0" step="0.01" defaultValue="0" /></Field>
           <Field label="Volume mensal estimado (un.)"><input name="monthlyVolume" type="number" min="1" step="1" defaultValue="100" required /></Field>
+          <Field label="Horas de produção por unidade"><input name="productionHoursPerUnit" type="number" min="0" step="0.01" defaultValue="0" /></Field>
           <Field label="Margem desejada (%)"><input name="margin" type="number" min="0" step="0.1" defaultValue="30" /></Field>
         </div>
         <label className="check-label"><input name="rateioEnabled" type="checkbox" defaultChecked /> Incluir despesas rateadas no custo</label>
@@ -2330,7 +2407,7 @@ function ClientsPage({ customers = [], user, onRun, onCustomersChanged }) {
   </>;
 }
 
-function QuotesPage({ products, materials = [], expenses, quotes, customers = [], profiles, onRun, onQuoteUpdated, user, profile, activeDreReport, onNavigate }) {
+function QuotesPage({ products, materials = [], expenses, quotes, customers = [], profiles, onRun, onQuoteUpdated, user, profile, activeDreReport, rateio, onNavigate }) {
   const [modal, setModal] = useState(false);
   const [revisionQuote, setRevisionQuote] = useState(null);
   const [previewQuote, setPreviewQuote] = useState(null);
@@ -2502,24 +2579,25 @@ function QuotesPage({ products, materials = [], expenses, quotes, customers = []
         if (lineIndex !== index) return line;
         if (field === 'productId') {
           const product = eligibleProducts.find((item) => item.id === value);
-          const unitCost = product ? productCost(product, products, expenses, activeDreReport, materials) : 0;
-          const suggestedPrice = roundMoney(unitCost * (1 + asNumber(line.margin) / 100));
+          const unitCost = product ? productCost(product, products, expenses, activeDreReport, materials, rateio) : 0;
+          const suggestedPrice = suggestedSellingPrice(unitCost, asNumber(line.margin), rateio);
           return {
             ...line,
             productId: value,
             productName: product?.name || line.productName,
-            unitPrice: line.priceSource === 'document' ? line.unitPrice : product ? String(suggestedPrice) : '',
+            unitPrice: line.priceSource === 'document' ? line.unitPrice : product && suggestedPrice != null ? String(roundMoney(suggestedPrice)) : '',
             priceSource: line.priceSource === 'document' ? 'document' : 'suggested',
           };
         }
         if (field === 'margin') {
           const product = eligibleProducts.find((item) => item.id === line.productId);
-          const unitCost = product ? productCost(product, products, expenses, activeDreReport, materials) : 0;
+          const unitCost = product ? productCost(product, products, expenses, activeDreReport, materials, rateio) : 0;
+          const suggestedPrice = suggestedSellingPrice(unitCost, asNumber(value), rateio);
           return {
             ...line,
             margin: value,
             unitPrice: line.priceSource === 'document' ? line.unitPrice
-              : product ? String(roundMoney(unitCost * (1 + asNumber(value) / 100))) : line.unitPrice,
+              : product && suggestedPrice != null ? String(roundMoney(suggestedPrice)) : '',
             priceSource: line.priceSource === 'document' ? 'document' : 'suggested',
           };
         }
@@ -2548,7 +2626,7 @@ function QuotesPage({ products, materials = [], expenses, quotes, customers = []
         const product = eligibleProducts.find(
           (item) => normalizeProductName(item.name) === normalizeProductName(line.productName),
         );
-        const cost = product ? productCost(product, products, expenses, activeDreReport, materials) : 0;
+        const cost = product ? productCost(product, products, expenses, activeDreReport, materials, rateio) : 0;
         const margin = cost > 0 ? roundMoney((line.unitPrice / cost - 1) * 100) : 30;
         return {
           productId: product?.id || '',
@@ -2604,6 +2682,7 @@ function QuotesPage({ products, materials = [], expenses, quotes, customers = []
       return;
     }
     if (draftItems.some((line) => !Number.isInteger(asNumber(line.quantity)) || asNumber(line.quantity) <= 0
+      || String(line.unitPrice ?? '').trim() === ''
       || !Number.isFinite(Number(line.unitPrice)) || Number(line.unitPrice) < 0)) {
       await onRun(async () => { throw new Error('Confira a quantidade e o preço de cada item do orçamento.'); });
       return;
@@ -2625,9 +2704,9 @@ function QuotesPage({ products, materials = [], expenses, quotes, customers = []
       const product = eligibleProducts.find((item) => item.id === line.productId);
       const quantity = asNumber(line.quantity);
       const margin = asNumber(line.margin);
-      const unitCost = productCost(product, products, expenses, activeDreReport, materials);
-      const suggestedUnitPrice = roundMoney(unitCost * (1 + margin / 100));
-      const listUnitPrice = roundMoney(line.unitPrice === '' ? suggestedUnitPrice : asNumber(line.unitPrice));
+      const unitCost = productCost(product, products, expenses, activeDreReport, materials, rateio);
+      const suggestedUnitPrice = suggestedSellingPrice(unitCost, margin, rateio);
+      const listUnitPrice = roundMoney(line.unitPrice === '' ? (suggestedUnitPrice ?? 0) : asNumber(line.unitPrice));
       const unitPrice = roundMoney(listUnitPrice * (1 - discountPercent / 100));
       const subtotal = roundMoney(quantity * listUnitPrice);
       const total = roundMoney(quantity * unitPrice);
@@ -2963,8 +3042,10 @@ function QuotesPage({ products, materials = [], expenses, quotes, customers = []
   });
   const draftBelowCostItems = (quoteDraft.items || []).filter((line) => {
     const product = eligibleProducts.find((item) => item.id === line.productId);
-    const cost = product ? productCost(product, products, expenses, activeDreReport, materials) : 0;
-    return product && asNumber(line.unitPrice) * (1 - asNumber(quoteDraft.discountPercent) / 100) < cost;
+    const cost = product ? productCost(product, products, expenses, activeDreReport, materials, rateio) : 0;
+    const netOfFixedExpenses = rateio.metodo_rateio_padrao === 'percentage'
+      ? 1 - rateio.percentual_despesa_fixa / 100 : 1;
+    return product && asNumber(line.unitPrice) * (1 - asNumber(quoteDraft.discountPercent) / 100) * netOfFixedExpenses < cost;
   });
   const draftTotal = roundMoney((quoteDraft.items || []).reduce((sum, line) => (
     sum + asNumber(line.quantity) * asNumber(line.unitPrice) * (1 - asNumber(quoteDraft.discountPercent) / 100)
@@ -3142,17 +3223,17 @@ function QuotesPage({ products, materials = [], expenses, quotes, customers = []
       <div className="quote-line-editors">
         {(quoteDraft.items || []).map((line, index) => {
           const product = eligibleProducts.find((item) => item.id === line.productId);
-          const unitCost = product ? productCost(product, products, expenses, activeDreReport, materials) : 0;
-          const suggestedPrice = product ? roundMoney(unitCost * (1 + asNumber(line.margin) / 100)) : 0;
+          const unitCost = product ? productCost(product, products, expenses, activeDreReport, materials, rateio) : 0;
+          const suggestedPrice = product ? suggestedSellingPrice(unitCost, asNumber(line.margin), rateio) : 0;
           return <section className="quote-line-editor" key={`quote-line-${index}`}>
             <div className="quote-line-heading"><strong>Item {index + 1}</strong>{quoteDraft.items.length > 1 && <button type="button" className="text-button" onClick={() => setQuoteDraft((current) => ({ ...current, items: current.items.filter((_, itemIndex) => itemIndex !== index) }))}>Remover item</button>}</div>
-            <Field label="Produto cadastrado"><select required value={line.productId} onChange={(event) => updateQuoteLine(index, 'productId', event.currentTarget.value)}><option value="" disabled>{line.productName ? `Selecione um produto para "${line.productName}"` : 'Selecione um produto'}</option>{eligibleProducts.map((item) => <option value={item.id} key={item.id}>{item.name} · custo {money(productCost(item, products, expenses, activeDreReport, materials))} · estoque {item.stock}</option>)}</select></Field>
+            <Field label="Produto cadastrado"><select required value={line.productId} onChange={(event) => updateQuoteLine(index, 'productId', event.currentTarget.value)}><option value="" disabled>{line.productName ? `Selecione um produto para "${line.productName}"` : 'Selecione um produto'}</option>{eligibleProducts.map((item) => <option value={item.id} key={item.id}>{item.name} · custo {money(productCost(item, products, expenses, activeDreReport, materials, rateio))} · estoque {item.stock}</option>)}</select></Field>
             <div className="field-grid">
               <Field label="Quantidade"><input type="number" min="1" step="1" required value={line.quantity} onChange={(event) => updateQuoteLine(index, 'quantity', event.currentTarget.value)} /></Field>
               <Field label="Margem desejada (%)"><input type="number" min="-100" step="0.1" value={line.margin} onChange={(event) => updateQuoteLine(index, 'margin', event.currentTarget.value)} /></Field>
             </div>
             <Field label="Preço unitário antes do desconto (R$)"><input type="number" min="0" step="0.01" required value={line.unitPrice} onChange={(event) => updateQuoteLine(index, 'unitPrice', event.currentTarget.value)} /></Field>
-            {product && <p className="muted">Preço sugerido (custo + margem): <strong>{money(suggestedPrice)}</strong> <button type="button" className="text-button" onClick={() => updateQuoteLine(index, 'unitPrice', String(suggestedPrice))}>Usar preço sugerido</button></p>}
+            {product && <p className="muted">Preço sugerido (custo + despesas + margem): <strong>{suggestedPriceLabel(suggestedPrice)}</strong> <button type="button" className="text-button" disabled={suggestedPrice == null} onClick={() => updateQuoteLine(index, 'unitPrice', String(roundMoney(suggestedPrice)))}>Usar preço sugerido</button></p>}
             <Field label="Descrição do item (opcional)"><textarea rows="2" value={line.description} onChange={(event) => updateQuoteLine(index, 'description', event.currentTarget.value)} placeholder="Detalhes do serviço ou produto" /></Field>
           </section>;
         })}

@@ -321,6 +321,9 @@ export function FinishedProductsCatalog({ products, materials, productCost, onRu
       salesUnit: product?.salesUnit || 'un',
       stock: duplicate ? '0' : String(Number(product?.stock) || 0),
       status: product?.status === 'draft' ? 'draft' : 'active',
+      productionHoursPerUnit: String(Number(product?.productionHoursPerUnit) || 0),
+      monthlyVolume: String(Number(product?.monthlyVolume) || 1),
+      rateioEnabled: product ? product.rateioEnabled !== false : true,
     };
     const nextMaterials = (previous?.materials || []).map((item) => ({ ...item }));
     const nextCosts = (previous?.costs || (product ? legacyCosts(product) : defaultCostRows())).map((item) => ({ ...item }));
@@ -361,7 +364,12 @@ export function FinishedProductsCatalog({ products, materials, productCost, onRu
           const parsed = JSON.parse(saved);
           if (parsed?.draft) {
             setEditing(parsed.editing || null);
-            setDraft(parsed.draft);
+            setDraft({
+              ...parsed.draft,
+              productionHoursPerUnit: parsed.draft.productionHoursPerUnit ?? '0',
+              monthlyVolume: parsed.draft.monthlyVolume ?? String(Number(parsed.editing?.monthlyVolume) || 1),
+              rateioEnabled: parsed.draft.rateioEnabled ?? parsed.editing?.rateioEnabled ?? false,
+            });
             setMaterialRows(parsed.materialRows || []);
             setCostRows(parsed.costRows || defaultCostRows());
             return;
@@ -409,7 +417,9 @@ export function FinishedProductsCatalog({ products, materials, productCost, onRu
       status: statusOverride || draft.status, composition, unitCost: totalCost,
       stock: Math.max(0, Math.floor(Number(draft.stock) || 0)),
       margin: Number(editing?.margin) || 30,
-      rateioEnabled: false, monthlyVolume: Number(editing?.monthlyVolume) || 1,
+      rateioEnabled: draft.rateioEnabled === true,
+      monthlyVolume: Math.max(1, Number(draft.monthlyVolume) || 1),
+      productionHoursPerUnit: Math.max(0, Number(draft.productionHoursPerUnit) || 0),
       description: editing?.description || '',
     };
     const success = await onRun(async () => {
@@ -450,6 +460,9 @@ export function FinishedProductsCatalog({ products, materials, productCost, onRu
           <Field label="Categoria"><input value={draft.category} onChange={(event) => updateDraft('category', event.currentTarget.value)} placeholder="Ex.: Painéis" /></Field>
           <Field label="Unidade de Venda"><input value={draft.salesUnit} onChange={(event) => updateDraft('salesUnit', event.currentTarget.value)} placeholder="un, m²..." /></Field>
           <Field label="Saldo em Estoque (un.)"><input type="number" min="0" step="1" required value={draft.stock} onChange={(event) => updateDraft('stock', event.currentTarget.value)} /></Field>
+          <Field label="Volume mensal estimado (un.)"><input type="number" min="1" step="1" required value={draft.monthlyVolume} onChange={(event) => updateDraft('monthlyVolume', event.currentTarget.value)} /></Field>
+          <Field label="Horas de produção por unidade"><input type="number" min="0" step="0.01" value={draft.productionHoursPerUnit} onChange={(event) => updateDraft('productionHoursPerUnit', event.currentTarget.value)} /></Field>
+          <label className="check-label"><input type="checkbox" checked={draft.rateioEnabled} onChange={(event) => updateDraft('rateioEnabled', event.currentTarget.checked)} /> Incluir despesas indiretas rateadas neste produto</label>
         </div>
       </section>
       <section className="composition-block">

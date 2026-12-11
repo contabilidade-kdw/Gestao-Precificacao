@@ -26,8 +26,8 @@ const makeSeedData = () => {
       { id: 'produto-caneca', name: 'Caneca artesanal', sku: 'CNC-001', description: 'Caneca de cerâmica artesanal.', purchaseCost: 22, laborCost: 7, packagingCost: 3, otherCost: 0, monthlyVolume: 40, rateioEnabled: true, stock: 12, margin: 45, createdAt: now },
     ],
     expenses: [
-      { id: 'despesa-energia', name: 'Energia elétrica', amount: 120, includedInAllocation: true, createdAt: now },
-      { id: 'despesa-internet', name: 'Internet', amount: 90, includedInAllocation: false, createdAt: now },
+      { id: 'despesa-energia', user_id: demoAdmin.uid, name: 'Energia elétrica', description: 'Energia elétrica', category: 'Utilidades', origin: 'manual', amount: 120, includedInAllocation: true, createdAt: now },
+      { id: 'despesa-internet', user_id: demoAdmin.uid, name: 'Internet', description: 'Internet', category: 'Utilidades', origin: 'manual', amount: 90, includedInAllocation: false, createdAt: now },
     ],
     quotes: [
       { id: 'orcamento-pendente', customer: 'Mariana Costa', productId: 'produto-cafe', productName: 'Café especial 250g', quantity: 3, unitCost: 22.76, unitPrice: 30.72, margin: 35, total: 92.16, status: 'pending', createdBy: demoAdmin.uid, createdByName: 'Administrador demonstração', createdAt: now },
@@ -55,6 +55,7 @@ const makeSeedData = () => {
     ],
     dreReports: [],
     dreSettings: [{ id: 'active', reportId: '' }],
+    rateioParameters: [],
     auditLogs: [],
     chatConversations: [],
     chatMessages: [],
@@ -70,8 +71,16 @@ function readData() {
   }
   try {
     const data = JSON.parse(saved);
+    if (!Array.isArray(data.expenses)) data.expenses = [];
+    for (const expense of data.expenses) {
+      if (!expense.user_id) expense.user_id = demoAdmin.uid;
+      if (!expense.description) expense.description = expense.name || '';
+      if (!expense.category) expense.category = 'Administrativo';
+      if (!expense.origin) expense.origin = 'manual';
+    }
     if (!Array.isArray(data.dreReports)) data.dreReports = [];
     if (!Array.isArray(data.dreSettings)) data.dreSettings = [{ id: 'active', reportId: '' }];
+    if (!Array.isArray(data.rateioParameters)) data.rateioParameters = [];
     if (!Array.isArray(data.auditLogs)) data.auditLogs = [];
     if (!Array.isArray(data.chatConversations)) data.chatConversations = [];
     if (!Array.isArray(data.chatMessages)) data.chatMessages = [];
@@ -572,6 +581,38 @@ export async function listProfiles() {
   return (data || []).map(profileFromRow);
 }
 
+const userModuleCodes = new Set(['precificacao', 'dre_custos', 'diagnostico']);
+
+export async function listUserModules(userId) {
+  if (!userId) throw new Error('Não foi possível identificar o usuário para carregar os módulos.');
+  if (!supabase) throw new Error('O serviço Supabase não está configurado para carregar os módulos.');
+  const { data, error } = await supabase.from('usuario_modulos')
+    .select('modulo_codigo')
+    .eq('user_id', userId)
+    .eq('ativo', true)
+    .order('modulo_codigo');
+  if (error) throw error;
+  return (data || []).map((row) => row.modulo_codigo);
+}
+
+export async function createModuleAccessRequest(userId, moduleCode, message = '') {
+  if (!userId) throw new Error('Entre no sistema para solicitar acesso a um módulo.');
+  if (!userModuleCodes.has(moduleCode)) throw new Error('O módulo solicitado não é válido.');
+  const requestMessage = String(message || '').trim();
+  if (requestMessage.length > 500) throw new Error('A mensagem deve ter no máximo 500 caracteres.');
+  if (!supabase) throw new Error('O serviço Supabase não está configurado para registrar solicitações.');
+
+  const { data, error } = await supabase.from('solicitacoes_modulos')
+    .insert({ user_id: userId, modulo_codigo: moduleCode, mensagem: requestMessage })
+    .select('id, user_id, modulo_codigo, mensagem, status, created_at')
+    .single();
+  if (error?.code === '23505') {
+    throw new Error('Já existe uma solicitação pendente para este módulo.');
+  }
+  if (error) throw error;
+  return data;
+}
+
 const clientColumns = [
   'cnpj', 'razao_social', 'nome_fantasia', 'logradouro', 'numero', 'complemento',
   'bairro', 'municipio', 'uf', 'cep', 'email', 'telefone', 'particularidades',
@@ -655,6 +696,221 @@ export async function deleteClient(clientId, userId) {
     .maybeSingle();
   if (error) throw error;
   if (!data) throw new Error('Cliente não encontrado ou não pertence ao usuário atual.');
+}
+
+const defaultRateioParameters = { productiveHours: 352, monthlyRevenue: 60000, method: 'hour' };
+
+function indirectExpenseFromRow(row) {
+  return {
+    id: row.id,
+    user_id: row.user_id,
+    name: row.descricao,
+    description: row.descricao,
+    category: row.categoria,
+    origin: row.origem,
+    amount: Number(row.valor_mensal) || 0,
+    includedInAllocation: row.incluir_rateio === true,
+    createdAt: row.created_at,
+  };
+}
+
+function rateioParametersFromRow(row, userId) {
+  return row ? {
+    user_id: row.user_id,
+    productiveHours: Number(row.horas_produtivas_mes),
+    monthlyRevenue: Number(row.faturamento_medio_mensal),
+    method: row.metodo_rateio_padrao,
+  } : { user_id: userId, ...defaultRateioParameters };
+}
+
+async function loadRateioData(userId) {
+  if (!userId) throw new Error('Não foi possível identificar o usuário para carregar o rateio.');
+  if (demoMode) {
+    const data = readData();
+    const legacyExpenseOwner = userId === demoAdmin.uid;
+    const expenses = data.expenses
+      .filter((expense) => expense.user_id === userId || (legacyExpenseOwner && !expense.user_id))
+      .map((expense) => ({
+        ...expense,
+        description: expense.description || expense.name || '',
+        category: expense.category || 'Administrativo',
+        origin: expense.origin || 'manual',
+        amount: Number(expense.amount) || 0,
+        includedInAllocation: expense.includedInAllocation === true,
+      }));
+    const parameters = data.rateioParameters.find((item) => item.user_id === userId);
+    return { expenses, parameters: parameters || { user_id: userId, ...defaultRateioParameters } };
+  }
+
+  const [expenseResult, parametersResult] = await Promise.all([
+    supabase.from('despesas_indiretas').select('*').eq('user_id', userId).order('created_at', { ascending: false }),
+    supabase.from('parametros_rateio').select('*').eq('user_id', userId).maybeSingle(),
+  ]);
+  if (expenseResult.error) throw expenseResult.error;
+  if (parametersResult.error) throw parametersResult.error;
+  return {
+    expenses: (expenseResult.data || []).map(indirectExpenseFromRow),
+    parameters: rateioParametersFromRow(parametersResult.data, userId),
+  };
+}
+
+export function subscribeRateioData(userId, onUpdate, onError) {
+  if (!userId) throw new Error('Não foi possível identificar o usuário para acompanhar o rateio.');
+  let closed = false;
+  const notify = async () => {
+    try {
+      const current = await loadRateioData(userId);
+      if (!closed) onUpdate(current);
+    } catch (issue) {
+      if (!closed) onError?.(issue);
+    }
+  };
+  void notify();
+
+  if (demoMode) {
+    const subscriber = { notify: () => { void notify(); } };
+    subscribers.add(subscriber);
+    return () => {
+      closed = true;
+      subscribers.delete(subscriber);
+    };
+  }
+
+  if (!realtimeSupabase) return () => { closed = true; };
+  const channel = realtimeSupabase.channel(`rateio:${userId}:${makeId()}`)
+    .on('postgres_changes', {
+      event: '*',
+      schema: 'public',
+      table: 'despesas_indiretas',
+      filter: `user_id=eq.${userId}`,
+    }, () => { void notify(); })
+    .on('postgres_changes', {
+      event: '*',
+      schema: 'public',
+      table: 'parametros_rateio',
+      filter: `user_id=eq.${userId}`,
+    }, () => { void notify(); })
+    .subscribe((status) => {
+      if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+        onError?.(new Error(`A sincronização do rateio falhou: ${status}.`));
+        void realtimeSupabase.removeChannel(channel);
+      }
+    });
+  return () => {
+    closed = true;
+    void realtimeSupabase.removeChannel(channel);
+  };
+}
+
+export async function saveIndirectExpense(expense, userId, expenseId = '') {
+  if (!userId) throw new Error('Não foi possível identificar o usuário para salvar a despesa.');
+  const description = String(expense.description || expense.name || '').trim();
+  const category = String(expense.category || 'Administrativo').trim();
+  const amount = Number(expense.amount);
+  if (!description || !category || !Number.isFinite(amount) || amount < 0) {
+    throw new Error('Informe uma descrição, uma categoria e um valor mensal válido.');
+  }
+  const includedInAllocation = expense.includedInAllocation === true;
+  if (demoMode) {
+    let savedExpense;
+    writeData((data) => {
+      if (!Array.isArray(data.expenses)) data.expenses = [];
+      if (expenseId) {
+        const index = data.expenses.findIndex((item) => item.id === expenseId && item.user_id === userId);
+        if (index < 0) throw new Error('Despesa não encontrada ou não pertence ao usuário atual.');
+        savedExpense = {
+          ...data.expenses[index],
+          name: description,
+          description,
+          category,
+          origin: 'manual',
+          amount,
+          includedInAllocation,
+          updatedAt: timestamp(),
+        };
+        data.expenses[index] = savedExpense;
+      } else {
+        savedExpense = {
+          id: makeId(),
+          user_id: userId,
+          name: description,
+          description,
+          category,
+          origin: 'manual',
+          amount,
+          includedInAllocation,
+          createdAt: timestamp(),
+        };
+        data.expenses.push(savedExpense);
+      }
+    });
+    return savedExpense;
+  }
+
+  const values = {
+    user_id: userId,
+    descricao: description,
+    categoria: category,
+    origem: 'manual',
+    valor_mensal: amount,
+    incluir_rateio: includedInAllocation,
+    updated_at: timestamp(),
+  };
+  const request = expenseId
+    ? supabase.from('despesas_indiretas').update(values).eq('id', expenseId).eq('user_id', userId).select().maybeSingle()
+    : supabase.from('despesas_indiretas').insert(values).select().single();
+  const { data, error } = await request;
+  if (error) throw error;
+  if (!data) throw new Error('Despesa não encontrada ou não pertence ao usuário atual.');
+  return indirectExpenseFromRow(data);
+}
+
+export async function deleteIndirectExpense(expenseId, userId) {
+  if (!expenseId || !userId) throw new Error('Não foi possível identificar a despesa e o usuário para excluir.');
+  if (demoMode) {
+    let deleted = false;
+    writeData((data) => {
+      const previousLength = data.expenses.length;
+      data.expenses = data.expenses.filter((item) => item.id !== expenseId || item.user_id !== userId);
+      deleted = previousLength !== data.expenses.length;
+    });
+    if (!deleted) throw new Error('Despesa não encontrada ou não pertence ao usuário atual.');
+    return;
+  }
+  const { data, error } = await supabase.from('despesas_indiretas')
+    .delete().eq('id', expenseId).eq('user_id', userId).select('id').maybeSingle();
+  if (error) throw error;
+  if (!data) throw new Error('Despesa não encontrada ou não pertence ao usuário atual.');
+}
+
+export async function saveRateioParameters(parameters, userId) {
+  if (!userId) throw new Error('Não foi possível identificar o usuário para salvar os parâmetros.');
+  const productiveHours = Number(parameters.productiveHours);
+  const monthlyRevenue = Number(parameters.monthlyRevenue);
+  const method = parameters.method;
+  if (!Number.isFinite(productiveHours) || productiveHours <= 0
+    || !Number.isFinite(monthlyRevenue) || monthlyRevenue < 0
+    || !['hour', 'percentage'].includes(method)) {
+    throw new Error('Informe horas produtivas maiores que zero, faturamento não negativo e um método de rateio válido.');
+  }
+  const saved = { user_id: userId, productiveHours, monthlyRevenue, method };
+  if (demoMode) {
+    writeData((data) => {
+      const index = data.rateioParameters.findIndex((item) => item.user_id === userId);
+      if (index < 0) data.rateioParameters.push(saved);
+      else data.rateioParameters[index] = saved;
+    });
+    return saved;
+  }
+  const { data, error } = await supabase.from('parametros_rateio').upsert({
+    user_id: userId,
+    horas_produtivas_mes: productiveHours,
+    faturamento_medio_mensal: monthlyRevenue,
+    metodo_rateio_padrao: method,
+    updated_at: timestamp(),
+  }, { onConflict: 'user_id' }).select().single();
+  if (error) throw error;
+  return rateioParametersFromRow(data, userId);
 }
 
 export async function ensureFirebaseProfile(user, { name, whatsappPhone, whatsappOptIn } = {}) {
